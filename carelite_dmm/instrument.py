@@ -138,8 +138,7 @@ class Agilent34401A:
         return self.t.query("*IDN?", 3.0)
 
     def reset(self) -> None:
-        self.t.write("*RST")
-        self.t.write("*CLS")
+        self.write_synced(["*RST", "*CLS"])
         self.s = MeasSettings()
 
     # ---- 設定 ----
@@ -175,11 +174,43 @@ class Agilent34401A:
         if f.key in ("FREQ", "PER"):
             cmds.append(f"{f.sense}:APER {s.aperture:g}")
         cmds.append("TRIG:DEL:AUTO ON" if s.trig_delay is None else f"TRIG:DEL {s.trig_delay:g}")
-        cmds.append(f"SAMP:COUN {max(1, s.samples)}")
+        n = max(1, s.samples)
+        cmds.append(f"SAMP:COUN {n}")
+        # 多筆取樣時由儀器內建 AVERage 運算平均，只回傳一個值
+        # （CareLite 回傳方向同樣只能處理 64 bytes，無法一次傳回多筆讀值）
+        if n > 1:
+            cmds += ["CALC:FUNC AVER", "CALC:STAT ON"]
+        else:
+            cmds.append("CALC:STAT OFF")
         cmds.append("DISP ON" if s.display else "DISP OFF")
-        for c in cmds:
-            self.t.write(c)
+        self.write_synced(cmds)
         return cmds
+
+    def write_synced(self, cmds: list[str], max_line: int = 56) -> None:
+        """把多個指令以 ;: 串成複合指令，每行結尾加 *OPC? 等儀器執行完畢。
+
+        實測：逐行快速送出設定時，CareLite 偶爾會把指令重送給儀器（例如 CONF? 被執行兩次），
+        導致 -410 Query INTERRUPTED。合併成少數幾行並以 *OPC? 同步可以避免。
+        實測：CareLite 一次只處理一個 USB 封包（64 bytes），較長的行會被截斷，儀器收到
+        不完整指令而報語法錯誤，剩下的半行又被轉接卡當成新指令，最後卡死。
+        因此每行（含 ;*OPC? 與 CRLF）限制在 max_line 字元內。
+        """
+        lines: list[str] = []
+        cur = ""
+        for c in cmds:
+            sep = ";" if c.startswith("*") else ";:"
+            cand = f"{cur}{sep}{c}" if cur else c
+            if len(cand) + len(";*OPC?") > max_line and cur:
+                lines.append(cur)
+                cur = c
+            else:
+                cur = cand
+        if cur:
+            lines.append(cur)
+        for line in lines:
+            resp = self.t.query(line + ";*OPC?", timeout=10.0)
+            if resp.strip() != "1":
+                raise ValueError(f"儀器同步失敗：送出 {line!r}，回應 {resp!r}")
 
     def current_function(self) -> str:
         """CONF? 回傳如 "VOLT +1.0E+01,+3.0E-05"，取出功能名稱。"""
@@ -195,12 +226,20 @@ class Agilent34401A:
             return None
 
     # ---- 量測 ----
+    # 多筆取樣：關閉再開啟 CALC 會清除統計暫存器，*WAI 等量測完成後才讀平均值
+    AVG_QUERY = "CALC:STAT OFF;:CALC:STAT ON;:INIT;*WAI;:CALC:AVER:AVER?"
+
     def read_block(self) -> list[float]:
-        raw = self.t.query("READ?", self.read_timeout)
+        """讀一個點。samples > 1 時回傳儀器端平均後的單一值。"""
+        cmd = self.AVG_QUERY if self.s.samples > 1 else "READ?"
+        raw = self.t.query(cmd, self.read_timeout)
         try:
-            return [float(x) for x in raw.split(",") if x.strip()]
+            vals = [float(x) for x in raw.split(",") if x.strip()]
         except ValueError as e:
             raise ValueError(f"無法解析讀值：{raw!r}") from e
+        if not vals:
+            raise ValueError(f"沒有讀值：{raw!r}")
+        return vals[:1]
 
     def read(self) -> float:
         vals = self.read_block()

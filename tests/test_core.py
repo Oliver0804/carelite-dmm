@@ -72,3 +72,40 @@ def test_running_stats():
         s.add(x)
     assert s.n == 4 and s.mean == 2.5 and math.isclose(s.std, 1.2909944, rel_tol=1e-6)
     assert s.min == 1 and s.max == 4
+
+
+def test_write_synced_splits_lines_under_buffer_limit():
+    from carelite_dmm.instrument import Agilent34401A
+
+    class Fake:
+        def __init__(self):
+            self.q = []
+
+        def query(self, cmd, timeout=3.0):
+            self.q.append(cmd)
+            return "1"
+
+    f = Fake()
+    d = Agilent34401A(f)
+    cmds = ["CONF:VOLT:DC AUTO", "VOLT:DC:NPLC 100", "ZERO:AUTO ON", "INP:IMP:AUTO ON",
+            "TRIG:DEL:AUTO ON", "SAMP:COUN 1", "DISP ON", "*CLS"]
+    d.write_synced(cmds)
+    assert all(len(q) <= 56 for q in f.q) and all(q.endswith(";*OPC?") for q in f.q)
+    joined = ";".join(q[: -len(";*OPC?")] for q in f.q)
+    for c in cmds:
+        assert c in joined
+    assert ";:*CLS" not in joined
+
+
+def test_multi_sample_uses_instrument_average_and_short_lines():
+    from carelite_dmm.instrument import Agilent34401A
+    from carelite_dmm.transport import MAX_LINE, SimTransport
+
+    t = SimTransport()
+    d = Agilent34401A(t)
+    d.apply(MeasSettings(func="DCV", nplc=0.02, samples=20))
+    vals = d.read_block()
+    assert len(vals) == 1 and 4.9 < vals[0] < 5.1
+    assert len(Agilent34401A.AVG_QUERY) <= MAX_LINE
+    d.apply(MeasSettings(func="DCV", nplc=0.02, samples=1))
+    assert len(d.read_block()) == 1

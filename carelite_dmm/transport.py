@@ -73,6 +73,9 @@ class Transport(ABC):
         pass
 
 
+MAX_LINE = 60  # CareLite 實測：超過一個 USB 封包（64 bytes，含 CRLF）的行會被截斷
+
+
 class PrologixLikeTransport(Transport):
     """CareLite 與 Prologix/AR488 共用的實作，差異由 flavor 決定。"""
 
@@ -91,25 +94,42 @@ class PrologixLikeTransport(Transport):
     def _send(self, line: str) -> None:
         if not self.ser:
             raise TransportError("尚未連線")
+        if self.flavor == "carelite" and len(line) > MAX_LINE:
+            raise TransportError(f"指令過長（{len(line)} 字元，上限 {MAX_LINE}），"
+                                 f"CareLite 會截斷並可能卡死：{line[:40]}…")
         self.ser.write((line + "\r\n").encode("ascii", errors="replace"))
         self.ser.flush()
 
-    def _readline(self, timeout: float) -> str:
+    def _readline(self, timeout: float, continue_cmd: str | None = None) -> str:
+        """讀到 LF 為止。
+
+        實測 CareLite 在儀器忙碌時（例如剛套用 100 NPLC 設定），偶爾只讀到半個回應
+        就結束 ++read，剩下的位元組留在儀器輸出緩衝區；若不讀完，下一個指令會造成
+        -410 Query INTERRUPTED。因此收到不完整的回應且靜默一段時間後，
+        再送一次 continue_cmd（++read）把剩下的部分讀回來。
+        """
         assert self.ser
         buf = bytearray()
         deadline = time.monotonic() + timeout
+        last_rx = time.monotonic()
+        retries = 0
         while time.monotonic() < deadline:
             n = self.ser.in_waiting
             if n:
                 buf += self.ser.read(n)
+                last_rx = time.monotonic()
                 if buf.endswith(b"\n"):
-                    break
+                    return buf.decode(errors="replace").strip()
+            elif buf and continue_cmd and retries < 5 and time.monotonic() - last_rx > 0.3:
+                retries += 1
+                self.log(f"回應不完整（{bytes(buf)!r}），續讀第 {retries} 次")
+                self._send(continue_cmd)
+                last_rx = time.monotonic()
             else:
                 time.sleep(0.005)
-        else:
-            if not buf:
-                raise TransportError(f"讀取逾時（{timeout:.1f}s 無回應）")
-        return buf.decode(errors="replace").strip()
+        if not buf:
+            raise TransportError(f"讀取逾時（{timeout:.1f}s 無回應）")
+        raise TransportError(f"回應不完整（可能超過轉接卡 64 bytes 上限）：{bytes(buf)!r}")
 
     def _drain(self, settle: float = 0.15) -> str:
         assert self.ser
@@ -183,6 +203,8 @@ class PrologixLikeTransport(Transport):
         self.ser.reset_input_buffer()
         self._send(cmd)
         self._send("++read eoi")
+        # 註：實測 CareLite 回應超過 64 bytes 時，後段資料會遺失，再送 ++read 也讀不回來，
+        # 所以不做續讀；呼叫端必須確保每個查詢的回應夠短（見 Agilent34401A.read_block）
         return self._readline(timeout)
 
     def adapter_command(self, cmd: str, timeout: float = 1.0) -> str:
@@ -275,6 +297,12 @@ class SimTransport(Transport):
         c = cmd.strip().upper()
         if c == "*IDN?":
             return "HEWLETT-PACKARD,34401A,0,11-5-2 (SIMULATED)"
+        if c.endswith("*OPC?"):
+            return "1"
+        if c.endswith("CALC:AVER:AVER?"):
+            time.sleep(min(self.nplc / 60.0 * self.samples, 2.0) + 0.01)
+            vals = [self._value() for _ in range(self.samples)]
+            return f"{sum(vals) / len(vals):+.8E}"
         if c in ("READ?", "MEAS?", "FETC?"):
             time.sleep(min(self.nplc / 60.0 * self.samples, 2.0) + 0.01)
             return ",".join(f"{self._value():+.8E}" for _ in range(self.samples))

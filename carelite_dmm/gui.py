@@ -111,7 +111,7 @@ class DeviceWorker:
     def _emit_block(self, vals: list[float]):
         good = [v for v in vals if abs(v) < OVERLOAD]
         v = sum(good) / len(good) if good else (vals[0] if vals else math.nan)
-        self.b.sample.emit(time.time(), v, len(vals))
+        self.b.sample.emit(time.time(), v, self.dmm.s.samples if self.dmm else len(vals))
 
     def _set_acq(self, on: bool):
         self.acquiring = on
