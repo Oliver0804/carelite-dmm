@@ -13,28 +13,39 @@ import threading
 import time
 from datetime import datetime
 
+import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, QSettings, Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
+    QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter, QTabWidget, QVBoxLayout,
+    QWidget,
 )
 
-from .instrument import FUNCTIONS, NPLC_CHOICES, OVERLOAD, Agilent34401A, format_range, si_format
+from .frontpanel import FrontPanel
+from .instrument import (
+    AC_FILTERS, APERTURES, AUTOZERO, DIGITS_NPLC, FUNC_BY_KEY, FUNCTIONS, NPLC_CHOICES, OVERLOAD,
+    Agilent34401A, MeasSettings, format_range, si_format, si_split,
+)
+from .processing import FILTER_MODES, FilterSettings, MathState, RunningStats, SoftFilter, apply_math
 from .transport import PrologixLikeTransport, SimTransport, Transport, TransportError, list_serial_ports
+
+ADAPTER_READ_LIMIT_S = 9.0  # CareLite ++read_tmo_ms 上限 9999 ms
 
 
 # --------------------------------------------------------------------------- worker
 class Bridge(QObject):
     log = Signal(str)
-    connected = Signal(str)          # IDN
+    connected = Signal(str)             # IDN
     disconnected = Signal()
-    sample = Signal(float, float)    # (unix time, value)
-    reply = Signal(str)              # SCPI 主控台回應
+    sample = Signal(float, float, int)  # (unix time, value, 區塊取樣數)
+    applied = Signal(object, str)       # (MeasSettings, 儀器錯誤佇列)
+    reply = Signal(str)
     acq_state = Signal(bool)
     error = Signal(str)
+    message = Signal(str)               # 顯示在 VFD 的短訊息
 
 
 class DeviceWorker:
@@ -63,7 +74,6 @@ class DeviceWorker:
         self.submit(self._disconnect)
         self.th.join(timeout=3)
 
-    # ---- loop ----
     def _run(self):
         while not self._stop:
             try:
@@ -83,7 +93,7 @@ class DeviceWorker:
         now = time.monotonic()
         self._next_t = max(self._next_t + self.interval, now)
         try:
-            v = self.dmm.read()
+            vals = self.dmm.read_block()
             self._fail_streak = 0
         except Exception as e:  # noqa: BLE001
             self._fail_streak += 1
@@ -92,11 +102,16 @@ class DeviceWorker:
                 self.b.error.emit("連續 3 次讀取失敗，已停止擷取。")
                 self._set_acq(False)
             return
-        self.b.sample.emit(time.time(), v)
+        self._emit_block(vals)
         self.count += 1
         if self.max_samples and self.count >= self.max_samples:
             self._set_acq(False)
             self.b.log.emit(f"已達設定筆數 {self.max_samples}，停止擷取。")
+
+    def _emit_block(self, vals: list[float]):
+        good = [v for v in vals if abs(v) < OVERLOAD]
+        v = sum(good) / len(good) if good else (vals[0] if vals else math.nan)
+        self.b.sample.emit(time.time(), v, len(vals))
 
     def _set_acq(self, on: bool):
         self.acquiring = on
@@ -120,6 +135,7 @@ class DeviceWorker:
             idn = dmm.idn()
             if not idn:
                 raise TransportError("*IDN? 沒有回應")
+            t.write("*CLS")
         except Exception:
             t.close()
             raise
@@ -127,9 +143,11 @@ class DeviceWorker:
         self.b.connected.emit(idn)
 
     def _disconnect(self, silent: bool = False):
-        self._set_acq(False) if self.acquiring else None
+        if self.acquiring:
+            self._set_acq(False)
         if self.transport:
             try:
+                self.transport.write("DISP ON")
                 self.transport.go_local()
             except Exception:  # noqa: BLE001
                 pass
@@ -141,15 +159,16 @@ class DeviceWorker:
     def disconnect(self):
         self._disconnect()
 
-    def configure(self, func_key, rng, nplc):
+    def apply(self, s: MeasSettings):
         self._need()
-        self.dmm.configure(func_key, rng, nplc)
+        cmds = self.dmm.apply(s)
         err = self.dmm.error()
-        self.b.log.emit(f"已設定 {func_key} 量程={rng or 'AUTO'} NPLC={nplc or '-'}；儀器狀態 {err}")
+        self.b.log.emit("設定 → " + "; ".join(cmds))
+        self.b.applied.emit(s, err)
 
     def single(self):
         self._need()
-        self.b.sample.emit(time.time(), self.dmm.read())
+        self._emit_block(self.dmm.read_block())
 
     def start(self, interval: float, max_samples: int):
         self._need()
@@ -158,6 +177,19 @@ class DeviceWorker:
 
     def stop(self):
         self._set_acq(False)
+
+    def read_errors(self):
+        self._need()
+        errs = []
+        for _ in range(20):
+            e = self.dmm.error()
+            if not e or e.startswith("+0"):
+                break
+            errs.append(e)
+        for e in errs:
+            self.b.log.emit(f"儀器錯誤：{e}")
+        self.b.message.emit(("ERR " + errs[0].split(",")[0].lstrip("+")) if errs else "NO ERRORS")
+        self.b.applied.emit(self.dmm.s, '+0,"No error"')
 
     def scpi(self, cmd: str):
         self._need()
@@ -180,145 +212,387 @@ class DeviceWorker:
             raise TransportError("尚未連線")
 
 
-# --------------------------------------------------------------------------- UI
+# --------------------------------------------------------------------------- VFD 格式化
+VFD_PREFIX = {"µ": "u"}
+
+
+def guess_range(f, v: float) -> float | None:
+    """以讀值推估自動量程目前所在的量程（34401A 有 20% 超量程）。"""
+    if not f.ranges:
+        return None
+    if v != v or abs(v) >= OVERLOAD:
+        return f.ranges[-1]
+    for r in f.ranges:
+        if abs(v) <= r * 1.2:
+            return r
+    return f.ranges[-1]
+
+
+def vfd_format(v: float, s: MeasSettings, unit_override: str | None = None,
+               force_range: float | None = None) -> tuple[str, str]:
+    """模擬 34401A 顯示格式：依量程固定小數位，例如 100 mV 量程 6½ 位 → +004.1700 mVDC。"""
+    f = s.function
+    if unit_override:  # dB / dBm
+        if v != v:
+            return "-----", unit_override
+        return f"{v:+.3f}", unit_override
+    if v != v:
+        return "-----", f.vfd_unit
+    total = s.digits + 1
+    r = force_range or s.rng or guess_range(f, v)
+    if abs(v) >= OVERLOAD:
+        if r:
+            _, p = si_split(r)
+            return "OVLD", VFD_PREFIX.get(p, p) + f.vfd_unit
+        return "OVLD", f.vfd_unit
+    if r:
+        m, p = si_split(r)
+        if f.unit == "V" and p == "k":  # 1000 V 量程顯示為 VDC
+            m, p = r, ""
+        scale = r / m
+        intd = len(str(int(round(m))))
+    else:
+        m, p = si_split(v)
+        scale = (v / m) if m else 1.0
+        intd = max(1, len(str(int(abs(m)))))
+    dec = max(0, total - intd)
+    width = 1 + intd + (1 + dec if dec else 0)
+    return f"{v / scale:+0{width}.{dec}f}", VFD_PREFIX.get(p, p) + f.vfd_unit
+
+
+# --------------------------------------------------------------------------- 主視窗
+def _form_label(text: str) -> QLabel:
+    lb = QLabel(text)
+    lb.setStyleSheet("color:#9aa3ad;")
+    return lb
+
+
+def _note(text: str) -> QLabel:
+    lb = QLabel(text)
+    lb.setWordWrap(True)
+    lb.setStyleSheet("color:#8b949e; font-size:11px;")
+    return lb
+
+
+class StatTile(QFrame):
+    def __init__(self, title: str):
+        super().__init__()
+        self.setObjectName("StatTile")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(10, 6, 10, 6)
+        v.setSpacing(0)
+        t = QLabel(title); t.setStyleSheet("color:#8b949e; font-size:11px; background:transparent;")
+        self.val = QLabel("-")
+        self.val.setStyleSheet("color:#e6edf3; font-size:15px; font-weight:600; background:transparent;")
+        self.val.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        v.addWidget(t); v.addWidget(self.val)
+
+    def set(self, text: str):
+        self.val.setText(text)
+
+
+VIEWS = ["", "MIN", "MAX", "AVG", "SDEV", "N"]
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("CareLite DMM — Agilent 34401A 數據擷取")
-        self.resize(1200, 760)
+        self.setWindowTitle("CareLite DMM — 34401A Remote Panel")
+        self.resize(1360, 920)
         self.settings = QSettings("bashcat", "carelite-dmm")
 
         self.bridge = Bridge()
         self.worker = DeviceWorker(self.bridge)
-        self.data_t: list[float] = []
-        self.data_v: list[float] = []
+        self.connected = False
+        self.acquiring = False
+
+        self.ms = MeasSettings()          # 使用者要求的儀器設定
+        self.active_ms = MeasSettings()   # 儀器已套用的設定
+        self.fs = FilterSettings()
+        self.filter = SoftFilter(self.fs)
+        self.math = MathState()
+        self.stats = RunningStats()
+        self.view = 0
+        self.last_raw = math.nan
+        self.last_disp = math.nan
+        self.unit_override: str | None = None
+
+        self.t: list[float] = []
+        self.raw: list[float] = []
+        self.proc: list[float] = []
+        self.outl: list[bool] = []
         self.t_start: float | None = None
-        self.unit = "V"
+        self._rate_marks: list[float] = []
+        self._dirty = False
+        self._autosave = None
+        self._autosave_w = None
+
+        self._apply_timer = QTimer(self, singleShot=True, interval=200, timeout=self._apply_now)
+        self._plot_timer = QTimer(self, interval=70, timeout=self._refresh_plot)
+        self._plot_timer.start()
 
         self._build_ui()
         self._wire()
         self._refresh_ports()
-        self._on_func_changed()
+        self._sync_widgets()
+        self._sync_filter_widgets()
         self._set_connected(False)
 
-    # ---- layout ----
+    # ================================================================ UI
     def _build_ui(self):
-        # 連線
-        g_conn = QGroupBox("連線")
-        f = QFormLayout(g_conn)
+        self.panel = FrontPanel()
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._tab_connection(), "連線")
+        self.tabs.addTab(self._tab_measure(), "量測參數")
+        self.tabs.addTab(self._tab_filter(), "濾波")
+        self.tabs.addTab(self._tab_math(), "數學")
+        self.tabs.addTab(self._tab_acquire(), "擷取")
+        self.tabs.setMinimumWidth(360)
+        self.tabs.setMaximumWidth(460)
+
+        self.tiles = {k: StatTile(k) for k in
+                      ["平均", "標準差", "穩定度", "最小", "最大", "峰峰值", "筆數", "剔除", "速率"]}
+        tiles = QGridLayout()
+        tiles.setSpacing(6)
+        for i, tile in enumerate(self.tiles.values()):
+            tiles.addWidget(tile, 0, i)
+
+        pg.setConfigOptions(antialias=True, background="#0d1117", foreground="#9aa3ad")
+        self.plot = pg.PlotWidget()
+        self.plot.showGrid(x=True, y=True, alpha=0.18)
+        self.plot.setLabel("bottom", "時間", units="s")
+        self.plot.addLegend(offset=(10, 10))
+        self.curve_raw = self.plot.plot(pen=pg.mkPen((150, 160, 170, 110), width=1), name="原始")
+        self.curve = self.plot.plot(pen=pg.mkPen("#3fd4c0", width=2), name="顯示值")
+        self.scatter_out = pg.ScatterPlotItem(size=7, brush=pg.mkBrush("#ff6b6b"), pen=None, name="離群值")
+        self.plot.addItem(self.scatter_out)
+        self.mean_line = pg.InfiniteLine(angle=0, pen=pg.mkPen("#f0b429", width=1, style=Qt.DashLine))
+        self.plot.addItem(self.mean_line)
+        self.mean_line.hide()
+
+        self.hist = pg.PlotWidget()
+        self.hist.showGrid(x=True, y=True, alpha=0.18)
+        self.hist.setLabel("left", "次數")
+        self.hist_bars = pg.BarGraphItem(x=[], height=[], width=1, brush="#2f81f7", pen=None)
+        self.hist.addItem(self.hist_bars)
+        self.hist_fit = self.hist.plot(pen=pg.mkPen("#f0b429", width=2))
+
+        self.sp_window = QSpinBox(); self.sp_window.setRange(0, 1_000_000); self.sp_window.setValue(0)
+        self.sp_window.setSpecialValueText("全部"); self.sp_window.setSingleStep(100)
+        self.sp_window.setSuffix(" 點")
+        self.ck_raw = QCheckBox("原始曲線"); self.ck_raw.setChecked(True)
+        self.ck_mean = QCheckBox("平均線"); self.ck_mean.setChecked(True)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("顯示最近")); bar.addWidget(self.sp_window)
+        bar.addSpacing(12); bar.addWidget(self.ck_raw); bar.addWidget(self.ck_mean); bar.addStretch(1)
+
+        self.chart_tabs = QTabWidget()
+        w_trend = QWidget(); vt = QVBoxLayout(w_trend); vt.setContentsMargins(4, 6, 4, 4)
+        vt.addLayout(bar); vt.addWidget(self.plot, 1)
+        self.chart_tabs.addTab(w_trend, "趨勢圖")
+        self.chart_tabs.addTab(self.hist, "直方圖（含常態分布擬合）")
+
+        self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(3000)
+        self.ed_cmd = QLineEdit()
+        self.ed_cmd.setPlaceholderText("SCPI 指令：*IDN?、CONF?、SYST:ERR?；++ 開頭送轉接卡")
+        self.bt_send = QPushButton("送出")
+        hc = QHBoxLayout(); hc.addWidget(self.ed_cmd, 1); hc.addWidget(self.bt_send)
+        w_log = QWidget(); vl = QVBoxLayout(w_log); vl.setContentsMargins(0, 0, 0, 0)
+        vl.addWidget(self.log, 1); vl.addLayout(hc)
+
+        right = QWidget(); rv = QVBoxLayout(right); rv.setContentsMargins(0, 0, 0, 0)
+        rv.addLayout(tiles)
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(self.chart_tabs); split.addWidget(w_log)
+        split.setSizes([460, 160])
+        rv.addWidget(split, 1)
+
+        lower = QSplitter(Qt.Horizontal)
+        lower.addWidget(self.tabs); lower.addWidget(right)
+        lower.setSizes([380, 980])
+
+        central = QWidget(); v = QVBoxLayout(central)
+        v.setContentsMargins(10, 10, 10, 10)
+        v.addWidget(self.panel)
+        v.addWidget(lower, 1)
+        self.setCentralWidget(central)
+
+    def _scroll(self, w: QWidget) -> QScrollArea:
+        sa = QScrollArea(); sa.setWidgetResizable(True); sa.setFrameShape(QFrame.NoFrame)
+        sa.setWidget(w)
+        return sa
+
+    def _tab_connection(self):
+        w = QWidget(); f = QFormLayout(w)
         self.cb_adapter = QComboBox()
         self.cb_adapter.addItem("CareLite / MeterCare Lite", "carelite")
         self.cb_adapter.addItem("Prologix / AR488 相容", "prologix")
         self.cb_adapter.addItem("模擬器（無硬體）", "sim")
-        self.cb_port = QComboBox()
-        self.cb_port.setMinimumWidth(220)
-        self.bt_refresh = QPushButton("重新整理")
+        self.cb_port = QComboBox(); self.cb_port.setMinimumWidth(200)
+        self.bt_refresh = QPushButton("↻"); self.bt_refresh.setFixedWidth(34)
         hp = QHBoxLayout(); hp.addWidget(self.cb_port, 1); hp.addWidget(self.bt_refresh)
-        self.sp_addr = QSpinBox(); self.sp_addr.setRange(1, 30); self.sp_addr.setValue(22)
-        self.ck_online = QCheckBox("連線前用 ++online 確認位址（部分韌體不支援，會卡死）"); self.ck_online.setChecked(False)
-        self.bt_connect = QPushButton("連線")
-        f.addRow("轉接卡", self.cb_adapter)
-        f.addRow("串口", hp)
-        f.addRow("GPIB 位址", self.sp_addr)
+        self.sp_addr = QSpinBox(); self.sp_addr.setRange(1, 30); self.sp_addr.setValue(15)
+        self.ck_online = QCheckBox("連線前用 ++online 確認位址（部分韌體不支援）")
+        self.bt_connect = QPushButton("連線"); self.bt_connect.setObjectName("Primary")
+        self.lb_idn = QLabel("未連線"); self.lb_idn.setWordWrap(True)
+        f.addRow(_form_label("轉接卡"), self.cb_adapter)
+        f.addRow(_form_label("串口"), hp)
+        f.addRow(_form_label("GPIB 位址"), self.sp_addr)
         f.addRow(self.ck_online)
         f.addRow(self.bt_connect)
-        self.lb_idn = QLabel("未連線"); self.lb_idn.setWordWrap(True)
-        f.addRow("儀器", self.lb_idn)
+        f.addRow(_form_label("儀器"), self.lb_idn)
+        f.addRow(_note("位址必須與 34401A 面板 Shift → I/O Menu → HP-IB ADDR 一致；"
+                       "對不存在的位址下指令會讓 CareLite 卡死，需拔插 USB。\n"
+                       "面板左側的 Power 鍵也可以連線／中斷。"))
+        return self._scroll(w)
 
-        # 量測設定
-        g_meas = QGroupBox("量測設定")
-        f2 = QFormLayout(g_meas)
+    def _tab_measure(self):
+        w = QWidget(); v = QVBoxLayout(w)
+        g = QGroupBox("功能與量程"); f = QFormLayout(g)
         self.cb_func = QComboBox()
         for fn in FUNCTIONS:
             self.cb_func.addItem(f"{fn.label} ({fn.key})", fn.key)
         self.cb_range = QComboBox()
+        f.addRow(_form_label("功能"), self.cb_func)
+        f.addRow(_form_label("量程"), self.cb_range)
+        v.addWidget(g)
+
+        g = QGroupBox("解析度與雜訊抑制（儀器端）"); f = QFormLayout(g)
         self.cb_nplc = QComboBox()
         for n in NPLC_CHOICES:
-            self.cb_nplc.addItem(f"{n:g} NPLC", n)
-        self.cb_nplc.setCurrentIndex(NPLC_CHOICES.index(10))
-        self.bt_apply = QPushButton("套用設定")
-        self.bt_reset = QPushButton("儀器重置 (*RST)")
-        f2.addRow("功能", self.cb_func)
-        f2.addRow("量程", self.cb_range)
-        f2.addRow("積分時間", self.cb_nplc)
-        hb = QHBoxLayout(); hb.addWidget(self.bt_apply); hb.addWidget(self.bt_reset)
-        f2.addRow(hb)
+            d = {0.02: "4½", 0.2: "5½", 1: "5½", 10: "6½", 100: "6½"}[n]
+            self.cb_nplc.addItem(f"{n:g} NPLC（{d} 位）", n)
+        self.cb_az = QComboBox()
+        for a, t in zip(AUTOZERO, ("ON（每次都歸零，最準）", "OFF（較快，會漂移）", "ONCE（只歸零一次）")):
+            self.cb_az.addItem(t, a)
+        self.cb_imp = QComboBox()
+        self.cb_imp.addItem("10 MΩ（固定）", False)
+        self.cb_imp.addItem("> 10 GΩ（100 mV / 1 V / 10 V 量程）", True)
+        self.cb_acf = QComboBox()
+        for hz, t in zip(AC_FILTERS, ("3 Hz 慢速（低頻訊號）", "20 Hz 中速", "200 Hz 快速")):
+            self.cb_acf.addItem(t, hz)
+        self.cb_aper = QComboBox()
+        for a, t in zip(APERTURES, ("10 ms（4½ 位）", "100 ms（5½ 位）", "1 s（6½ 位）")):
+            self.cb_aper.addItem(t, a)
+        f.addRow(_form_label("積分時間"), self.cb_nplc)
+        f.addRow(_form_label("自動歸零"), self.cb_az)
+        f.addRow(_form_label("輸入阻抗"), self.cb_imp)
+        f.addRow(_form_label("AC 濾波器"), self.cb_acf)
+        f.addRow(_form_label("閘門時間"), self.cb_aper)
+        v.addWidget(g)
 
-        # 擷取
-        g_acq = QGroupBox("擷取")
-        f3 = QFormLayout(g_acq)
+        g = QGroupBox("觸發與取樣"); f = QFormLayout(g)
+        self.ck_tdel_auto = QCheckBox("自動"); self.ck_tdel_auto.setChecked(True)
+        self.sp_tdel = QDoubleSpinBox(); self.sp_tdel.setRange(0, 3600); self.sp_tdel.setDecimals(3)
+        self.sp_tdel.setSuffix(" s"); self.sp_tdel.setSingleStep(0.1)
+        ht = QHBoxLayout(); ht.addWidget(self.ck_tdel_auto); ht.addWidget(self.sp_tdel, 1)
+        self.sp_samples = QSpinBox(); self.sp_samples.setRange(1, 512)
+        self.sp_samples.setToolTip("每次 READ? 讓儀器連續取 N 筆，電腦端平均成一個點（區塊平均）")
+        self.ck_disp = QCheckBox("儀器面板顯示（關閉可略微加快）"); self.ck_disp.setChecked(True)
+        self.lb_est = _note("")
+        f.addRow(_form_label("觸發延遲"), ht)
+        f.addRow(_form_label("每點取樣數"), self.sp_samples)
+        f.addRow(self.ck_disp)
+        f.addRow(self.lb_est)
+        v.addWidget(g)
+
+        g = QGroupBox("快速預設"); h = QGridLayout(g)
+        presets = [("一般量測", "normal"), ("小訊號 / 高精度", "small"),
+                   ("低頻 AC", "lowac"), ("快速擷取", "fast")]
+        for i, (t, k) in enumerate(presets):
+            b = QPushButton(t)
+            b.clicked.connect(lambda _=False, k=k: self._preset(k))
+            h.addWidget(b, i // 2, i % 2)
+        v.addWidget(g)
+        v.addWidget(_note("小訊號／高精度：100 NPLC、自動歸零 ON、DCV 使用 >10 GΩ 輸入阻抗，"
+                          "並開啟 10 點移動平均與 4σ 離群值剔除。"))
+
+        self.bt_reset = QPushButton("儀器重置 (*RST)")
+        v.addWidget(self.bt_reset)
+        v.addStretch(1)
+        return self._scroll(w)
+
+    def _tab_filter(self):
+        w = QWidget(); v = QVBoxLayout(w)
+        g = QGroupBox("數位濾波（電腦端）"); f = QFormLayout(g)
+        self.cb_fmode = QComboBox()
+        for k, t in FILTER_MODES.items():
+            self.cb_fmode.addItem(t, k)
+        self.sp_fwin = QSpinBox(); self.sp_fwin.setRange(2, 1000); self.sp_fwin.setValue(10)
+        self.sp_fwin.setSuffix(" 點")
+        self.sp_tau = QDoubleSpinBox(); self.sp_tau.setRange(1, 1000); self.sp_tau.setValue(5)
+        self.sp_tau.setSuffix(" 點")
+        self.sp_reset = QDoubleSpinBox(); self.sp_reset.setRange(0, 100); self.sp_reset.setSuffix(" %")
+        self.sp_reset.setToolTip("讀值跳動超過此比例時重置濾波器（換接待測物時避免拖尾），0 = 關閉")
+        f.addRow(_form_label("濾波方式"), self.cb_fmode)
+        f.addRow(_form_label("視窗長度"), self.sp_fwin)
+        f.addRow(_form_label("EMA 時間常數"), self.sp_tau)
+        f.addRow(_form_label("跳動重置門檻"), self.sp_reset)
+        v.addWidget(g)
+
+        g = QGroupBox("離群值剔除（Hampel）"); f = QFormLayout(g)
+        self.ck_outlier = QCheckBox("啟用")
+        self.sp_k = QDoubleSpinBox(); self.sp_k.setRange(1.5, 20); self.sp_k.setValue(4)
+        self.sp_k.setSingleStep(0.5); self.sp_k.setSuffix(" σ")
+        f.addRow(self.ck_outlier)
+        f.addRow(_form_label("門檻"), self.sp_k)
+        v.addWidget(g)
+
+        v.addWidget(_note("處理順序：原始讀值 → 離群值剔除 → 平滑濾波 → 數學運算（Null / dB / dBm）→ 顯示。\n\n"
+                          "降低雜訊請優先調整「量測參數」的 NPLC、自動歸零與每點取樣數（儀器端，"
+                          "真正降低量測雜訊）；這裡的濾波只在電腦端平滑顯示，會增加反應延遲。"))
+        v.addStretch(1)
+        return self._scroll(w)
+
+    def _tab_math(self):
+        w = QWidget(); v = QVBoxLayout(w)
+        g = QGroupBox("數學運算"); f = QFormLayout(g)
+        self.cb_math = QComboBox()
+        for k, t in (("off", "關閉"), ("null", "Null 歸零"), ("db", "dB（相對）"), ("dbm", "dBm"),
+                     ("minmax", "Min / Max 統計")):
+            self.cb_math.addItem(t, k)
+        self.ed_null = QDoubleSpinBox(); self.ed_null.setDecimals(9); self.ed_null.setRange(-1e9, 1e9)
+        self.bt_null_take = QPushButton("取下一筆")
+        hn = QHBoxLayout(); hn.addWidget(self.ed_null, 1); hn.addWidget(self.bt_null_take)
+        self.ed_dbref = QDoubleSpinBox(); self.ed_dbref.setDecimals(6); self.ed_dbref.setRange(1e-9, 1e6)
+        self.ed_dbref.setValue(1.0); self.ed_dbref.setSuffix(" V")
+        self.cb_dbm = QComboBox()
+        for ohm in (50, 75, 93, 110, 124, 125, 135, 150, 250, 300, 500, 600, 800, 900, 1000, 1200, 8000):
+            self.cb_dbm.addItem(f"{ohm} Ω", float(ohm))
+        self.cb_dbm.setCurrentIndex(self.cb_dbm.findData(600.0))
+        f.addRow(_form_label("模式"), self.cb_math)
+        f.addRow(_form_label("Null 偏移"), hn)
+        f.addRow(_form_label("dB 參考"), self.ed_dbref)
+        f.addRow(_form_label("dBm 參考阻抗"), self.cb_dbm)
+        v.addWidget(g)
+        v.addWidget(_note("面板操作：Null 鍵＝歸零，Shift + Null＝dB，Shift + Min Max＝dBm。\n"
+                          "Min Max 會重新開始統計，用 ◀ ▶ 在 VFD 上切換 MIN / MAX / AVG / SDEV / N。\n"
+                          "數學運算在電腦端進行，不改變儀器的 CALC 設定。"))
+        v.addStretch(1)
+        return self._scroll(w)
+
+    def _tab_acquire(self):
+        w = QWidget(); f = QFormLayout(w)
         self.sp_interval = QSpinBox(); self.sp_interval.setRange(0, 3_600_000); self.sp_interval.setSuffix(" ms")
-        self.sp_interval.setValue(500); self.sp_interval.setToolTip("0 = 儀器能多快就多快")
+        self.sp_interval.setValue(0); self.sp_interval.setToolTip("0 = 儀器能多快就多快")
         self.sp_max = QSpinBox(); self.sp_max.setRange(0, 10_000_000); self.sp_max.setSpecialValueText("不限")
         self.bt_single = QPushButton("單次讀取")
-        self.bt_start = QPushButton("開始擷取")
+        self.bt_start = QPushButton("開始擷取"); self.bt_start.setObjectName("Primary")
         self.bt_clear = QPushButton("清除資料")
         self.bt_export = QPushButton("匯出 CSV…")
-        self.ck_autosave = QCheckBox("擷取時即時寫入 CSV")
-        f3.addRow("取樣間隔", self.sp_interval)
-        f3.addRow("筆數上限", self.sp_max)
+        self.ck_autosave = QCheckBox("擷取時即時寫入 CSV（VFD 亮 Mem）")
+        f.addRow(_form_label("取樣間隔"), self.sp_interval)
+        f.addRow(_form_label("筆數上限"), self.sp_max)
         g = QGridLayout()
         g.addWidget(self.bt_single, 0, 0); g.addWidget(self.bt_start, 0, 1)
         g.addWidget(self.bt_clear, 1, 0); g.addWidget(self.bt_export, 1, 1)
-        f3.addRow(g)
-        f3.addRow(self.ck_autosave)
+        f.addRow(g)
+        f.addRow(self.ck_autosave)
+        f.addRow(_note("面板 Single＝單次讀取，Shift + Single（Auto/Hold）＝開始／暫停連續擷取。"))
+        return self._scroll(w)
 
-        # SCPI 主控台
-        g_con = QGroupBox("SCPI 主控台（以 ? 結尾會讀回應；++ 開頭送轉接卡）")
-        v = QVBoxLayout(g_con)
-        self.ed_cmd = QLineEdit(); self.ed_cmd.setPlaceholderText("例如 *IDN?  或  CONF?  或  ++addr")
-        self.bt_send = QPushButton("送出")
-        h = QHBoxLayout(); h.addWidget(self.ed_cmd, 1); h.addWidget(self.bt_send)
-        v.addLayout(h)
-
-        left = QWidget(); lv = QVBoxLayout(left)
-        for w in (g_conn, g_meas, g_acq, g_con):
-            lv.addWidget(w)
-        lv.addStretch(1)
-        left.setFixedWidth(380)
-
-        # 右側：讀值 + 統計 + 圖
-        self.lb_value = QLabel("---")
-        fnt = QFont("Menlo" if sys.platform == "darwin" else "Consolas" if sys.platform == "win32" else "Monospace")
-        fnt.setPointSize(44); fnt.setBold(True)
-        self.lb_value.setFont(fnt)
-        self.lb_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.lb_value.setStyleSheet("background:#111; color:#7CFC9A; padding:12px; border-radius:6px;")
-        self.lb_raw = QLabel(""); self.lb_raw.setAlignment(Qt.AlignRight)
-
-        self.stat_labels = {}
-        gs = QGridLayout()
-        for i, k in enumerate(["筆數", "平均", "標準差", "最小", "最大", "峰峰值"]):
-            t = QLabel(k); t.setStyleSheet("color:gray")
-            val = QLabel("-"); val.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            gs.addWidget(t, 0, i); gs.addWidget(val, 1, i)
-            self.stat_labels[k] = val
-
-        pg.setConfigOptions(antialias=True)
-        self.plot = pg.PlotWidget()
-        self.plot.showGrid(x=True, y=True, alpha=0.3)
-        self.plot.setLabel("bottom", "時間", units="s")
-        self.curve = self.plot.plot(pen=pg.mkPen("#2e86de", width=1.5))
-
-        self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(2000)
-
-        right = QWidget(); rv = QVBoxLayout(right)
-        rv.addWidget(self.lb_value); rv.addWidget(self.lb_raw); rv.addLayout(gs)
-        split = QSplitter(Qt.Vertical)
-        split.addWidget(self.plot); split.addWidget(self.log)
-        split.setSizes([500, 160])
-        rv.addWidget(split, 1)
-
-        central = QWidget(); hl = QHBoxLayout(central)
-        hl.addWidget(left); hl.addWidget(right, 1)
-        self.setCentralWidget(central)
-
-        # 還原設定
-        s = self.settings
-        self.cb_adapter.setCurrentIndex(max(0, self.cb_adapter.findData(s.value("adapter", "carelite"))))
-        self.sp_addr.setValue(int(s.value("addr", 22)))
-        self.sp_interval.setValue(int(s.value("interval", 500)))
-
+    # ================================================================ wiring
     def _wire(self):
         b = self.bridge
         b.log.connect(self._log)
@@ -326,23 +600,51 @@ class MainWindow(QMainWindow):
         b.connected.connect(self._on_connected)
         b.disconnected.connect(lambda: self._set_connected(False))
         b.sample.connect(self._on_sample)
+        b.applied.connect(self._on_applied)
         b.reply.connect(self._log)
         b.acq_state.connect(self._on_acq_state)
+        b.message.connect(self._vfd_message)
+
+        self.panel.key.connect(self._on_key)
+        self.panel.power.connect(self._toggle_connect)
 
         self.bt_refresh.clicked.connect(self._refresh_ports)
         self.cb_adapter.currentIndexChanged.connect(self._on_adapter_changed)
         self.bt_connect.clicked.connect(self._toggle_connect)
-        self.cb_func.currentIndexChanged.connect(self._on_func_changed)
-        self.bt_apply.clicked.connect(self._apply)
-        self.bt_reset.clicked.connect(lambda: self.worker.submit(self.worker.reset))
-        self.bt_single.clicked.connect(lambda: self.worker.submit(self.worker.single))
+
+        for wdg in (self.cb_func, self.cb_range, self.cb_nplc, self.cb_az, self.cb_imp, self.cb_acf, self.cb_aper):
+            wdg.currentIndexChanged.connect(self._on_meas_widget)
+        self.ck_tdel_auto.toggled.connect(self._on_meas_widget)
+        self.sp_tdel.valueChanged.connect(self._on_meas_widget)
+        self.sp_samples.valueChanged.connect(self._on_meas_widget)
+        self.ck_disp.toggled.connect(self._on_meas_widget)
+        self.bt_reset.clicked.connect(self._reset_instrument)
+
+        self.cb_fmode.currentIndexChanged.connect(self._on_filter_widget)
+        for wdg in (self.sp_fwin, self.sp_tau, self.sp_k, self.sp_reset):
+            wdg.valueChanged.connect(self._on_filter_widget)
+        self.ck_outlier.toggled.connect(self._on_filter_widget)
+
+        self.cb_math.currentIndexChanged.connect(lambda _: self._set_math(self.cb_math.currentData()))
+        self.ed_null.valueChanged.connect(lambda v: setattr(self.math, "null_offset", v))
+        self.bt_null_take.clicked.connect(self._null_take)
+        self.ed_dbref.valueChanged.connect(lambda v: setattr(self.math, "db_ref", v))
+        self.cb_dbm.currentIndexChanged.connect(
+            lambda _: setattr(self.math, "dbm_ref_ohm", self.cb_dbm.currentData()))
+
+        self.bt_single.clicked.connect(lambda: self._on_key("SINGLE"))
         self.bt_start.clicked.connect(self._toggle_acq)
         self.bt_clear.clicked.connect(self._clear)
         self.bt_export.clicked.connect(self._export)
         self.bt_send.clicked.connect(self._send_scpi)
         self.ed_cmd.returnPressed.connect(self._send_scpi)
+        self.chart_tabs.currentChanged.connect(lambda _: setattr(self, "_dirty", True))
 
-    # ---- helpers ----
+        s = self.settings
+        self.cb_adapter.setCurrentIndex(max(0, self.cb_adapter.findData(s.value("adapter", "carelite"))))
+        self.sp_addr.setValue(int(s.value("addr", 15)))
+
+    # ================================================================ helpers
     def _log(self, msg: str):
         self.log.appendPlainText(f"[{datetime.now():%H:%M:%S}] {msg}")
 
@@ -351,45 +653,51 @@ class MainWindow(QMainWindow):
         if not self.connected:
             self.bt_connect.setEnabled(True)
             self.bt_connect.setText("連線")
+            self.panel.vfd.set_powered(False)
+        else:
+            self.panel.vfd.set_ann("ERROR", True)
         QMessageBox.warning(self, "錯誤", msg)
+
+    def _vfd_message(self, text: str):
+        self.panel.vfd.set_tag("")
+        self.panel.vfd.set_message(text)
+        QTimer.singleShot(1500, self._update_vfd)
 
     def _refresh_ports(self):
         cur = self.cb_port.currentData() or self.settings.value("port", "")
         self.cb_port.clear()
         for dev, desc in list_serial_ports():
-            self.cb_port.addItem(f"{dev}  —  {desc}", dev)
+            self.cb_port.addItem(f"{dev} — {desc}", dev)
         i = self.cb_port.findData(cur)
         if i >= 0:
             self.cb_port.setCurrentIndex(i)
         self._on_adapter_changed()
 
     def _on_adapter_changed(self):
-        sim = self.cb_adapter.currentData() == "sim"
-        self.cb_port.setEnabled(not sim)
-        self.bt_refresh.setEnabled(not sim)
-        self.ck_online.setEnabled(self.cb_adapter.currentData() == "carelite")
-
-    def _on_func_changed(self):
-        fn = FUNCTIONS[self.cb_func.currentIndex()]
-        self.cb_range.clear()
-        self.cb_range.addItem("自動", None)
-        for r in fn.ranges:
-            self.cb_range.addItem(format_range(fn, r), r)
-        self.cb_range.setEnabled(bool(fn.ranges))
-        self.cb_nplc.setEnabled(fn.nplc_cmd is not None)
+        kind = self.cb_adapter.currentData()
+        self.cb_port.setEnabled(kind != "sim" and not self.connected)
+        self.bt_refresh.setEnabled(kind != "sim" and not self.connected)
+        self.ck_online.setEnabled(kind == "carelite" and not self.connected)
 
     def _set_connected(self, on: bool):
         self.connected = on
         self.bt_connect.setEnabled(True)
         self.bt_connect.setText("中斷連線" if on else "連線")
-        for w in (self.cb_adapter, self.cb_port, self.bt_refresh, self.sp_addr, self.ck_online):
-            w.setEnabled(not on)
+        for wdg in (self.cb_adapter, self.sp_addr):
+            wdg.setEnabled(not on)
+        self._on_adapter_changed()
+        for wdg in (self.bt_single, self.bt_start, self.bt_send, self.ed_cmd, self.bt_reset):
+            wdg.setEnabled(on)
+        self.panel.set_power_led(on)
         if not on:
-            self._on_adapter_changed()
             self.lb_idn.setText("未連線")
-        for w in (self.bt_apply, self.bt_reset, self.bt_single, self.bt_start, self.bt_send, self.ed_cmd):
-            w.setEnabled(on)
+            self.panel.vfd.set_powered(False)
+            self.acquiring = False
+        else:
+            self.panel.vfd.set_powered(True)
+        self._update_annunciators()
 
+    # ================================================================ 連線 / 擷取
     def _toggle_connect(self):
         if self.connected:
             self.worker.submit(self.worker.disconnect)
@@ -397,33 +705,31 @@ class MainWindow(QMainWindow):
         kind = self.cb_adapter.currentData()
         port = self.cb_port.currentData()
         if kind != "sim" and not port:
-            QMessageBox.information(self, "沒有串口", "找不到可用串口，請確認轉接卡已插上後按「重新整理」。")
+            QMessageBox.information(self, "沒有串口", "找不到可用串口，請確認轉接卡已插上後按 ↻。")
             return
         s = self.settings
         s.setValue("adapter", kind); s.setValue("port", port or ""); s.setValue("addr", self.sp_addr.value())
         self.bt_connect.setEnabled(False)
         self.bt_connect.setText("連線中…")
+        self.panel.vfd.set_powered(True)
+        self.panel.vfd.set_message("CONNECT")
         self.worker.submit(self.worker.connect, kind, port, self.sp_addr.value(), self.ck_online.isChecked())
 
     def _on_connected(self, idn: str):
         self._set_connected(True)
         self.lb_idn.setText(idn)
         self._log(f"已連線：{idn}")
-        self._apply()
-
-    def _apply(self):
-        fn = FUNCTIONS[self.cb_func.currentIndex()]
-        self.unit = fn.unit
-        self.plot.setLabel("left", fn.label, units=fn.unit)
-        nplc = self.cb_nplc.currentData() if fn.nplc_cmd else None
-        self.worker.submit(self.worker.configure, fn.key, self.cb_range.currentData(), nplc)
+        model = idn.split(",")[1].strip() if "," in idn else "DMM"
+        self._vfd_message(model[:10])
+        self._apply_now()
 
     def _toggle_acq(self):
-        if self.worker.acquiring:
+        if self.acquiring:
             self.worker.submit(self.worker.stop)
             return
-        self.settings.setValue("interval", self.sp_interval.value())
-        if self.ck_autosave.isChecked():
+        if not self.connected:
+            return
+        if self.ck_autosave.isChecked() and not self._autosave:
             path, _ = QFileDialog.getSaveFileName(
                 self, "即時寫入 CSV", f"34401A_{datetime.now():%Y%m%d_%H%M%S}.csv", "CSV (*.csv)")
             if not path:
@@ -432,87 +738,473 @@ class MainWindow(QMainWindow):
         self.worker.submit(self.worker.start, self.sp_interval.value() / 1000.0, self.sp_max.value())
 
     def _on_acq_state(self, on: bool):
+        self.acquiring = on
         self.bt_start.setText("停止擷取" if on else "開始擷取")
-        for w in (self.bt_apply, self.bt_reset, self.bt_single, self.cb_func, self.cb_range, self.cb_nplc):
-            w.setEnabled(not on and self.connected)
-        if on:
-            self.cb_range.setEnabled(False)
-        else:
-            self._on_func_changed() if self.connected else None
+        self.bt_single.setEnabled(self.connected and not on)
+        if not on:
             self._close_autosave()
+        self._update_annunciators()
 
-    # ---- data ----
-    _autosave = None
-    _autosave_w = None
+    # ================================================================ 設定同步
+    def _sync_widgets(self):
+        """把 self.ms / math 同步到控制項（不觸發事件）。"""
+        ms = self.ms
+        f = ms.function
+        ws = [self.cb_func, self.cb_range, self.cb_nplc, self.cb_az, self.cb_imp, self.cb_acf, self.cb_aper,
+              self.ck_tdel_auto, self.sp_tdel, self.sp_samples, self.ck_disp, self.cb_math]
+        for wdg in ws:
+            wdg.blockSignals(True)
+        self.cb_func.setCurrentIndex(self.cb_func.findData(ms.func))
+        self.cb_range.clear()
+        self.cb_range.addItem("自動", None)
+        for r in f.ranges:
+            self.cb_range.addItem(format_range(f, r), r)
+        self.cb_range.setCurrentIndex(max(0, self.cb_range.findData(ms.rng)) if ms.rng else 0)
+        self.cb_range.setEnabled(bool(f.ranges))
+        self.cb_nplc.setCurrentIndex(max(0, self.cb_nplc.findData(ms.nplc)))
+        self.cb_nplc.setEnabled(f.has_nplc)
+        self.cb_az.setCurrentIndex(max(0, self.cb_az.findData(ms.autozero)))
+        self.cb_az.setEnabled(f.has_autozero)
+        self.cb_imp.setCurrentIndex(1 if ms.hi_z else 0)
+        self.cb_imp.setEnabled(f.key == "DCV")
+        self.cb_acf.setCurrentIndex(max(0, self.cb_acf.findData(ms.ac_filter)))
+        self.cb_acf.setEnabled(f.key in ("ACV", "ACI"))
+        self.cb_aper.setCurrentIndex(max(0, self.cb_aper.findData(ms.aperture)))
+        self.cb_aper.setEnabled(f.key in ("FREQ", "PER"))
+        self.ck_tdel_auto.setChecked(ms.trig_delay is None)
+        self.sp_tdel.setEnabled(ms.trig_delay is not None)
+        if ms.trig_delay is not None:
+            self.sp_tdel.setValue(ms.trig_delay)
+        self.sp_samples.setValue(ms.samples)
+        self.ck_disp.setChecked(ms.display)
+        self.cb_math.setCurrentIndex(self.cb_math.findData(self.math.mode))
+        for wdg in ws:
+            wdg.blockSignals(False)
+        self._update_estimate()
+        self._update_annunciators()
 
+    def _update_estimate(self):
+        est = self.ms.est_sample_time() * self.ms.samples
+        txt = f"預估每點約 {est:.2f} s（約 {1 / est:.1f} 點/秒，未含 GPIB 傳輸）" if est > 0 else ""
+        if est > ADAPTER_READ_LIMIT_S:
+            txt += "\n⚠ 超過 CareLite 讀取逾時上限 9.99 s，請降低 NPLC 或每點取樣數"
+            self.lb_est.setStyleSheet("color:#ff7b72; font-size:11px;")
+        else:
+            self.lb_est.setStyleSheet("color:#8b949e; font-size:11px;")
+        self.lb_est.setText(txt)
+
+    def _on_meas_widget(self, *_):
+        func = self.cb_func.currentData()
+        changed_func = func != self.ms.func
+        self.ms = self.ms.copy(
+            func=func,
+            rng=None if changed_func else self.cb_range.currentData(),
+            nplc=self.cb_nplc.currentData(),
+            autozero=self.cb_az.currentData(),
+            hi_z=bool(self.cb_imp.currentData()),
+            ac_filter=self.cb_acf.currentData(),
+            aperture=self.cb_aper.currentData(),
+            trig_delay=None if self.ck_tdel_auto.isChecked() else self.sp_tdel.value(),
+            samples=self.sp_samples.value(),
+            display=self.ck_disp.isChecked(),
+        )
+        if changed_func and self.math.mode in ("db", "dbm") and func not in ("DCV", "ACV"):
+            self._set_math("off")
+        self._sync_widgets()
+        self._schedule_apply()
+
+    def _schedule_apply(self):
+        self._update_estimate()
+        if self.connected:
+            self._apply_timer.start()
+
+    def _apply_now(self):
+        if self.connected:
+            self.worker.submit(self.worker.apply, self.ms)
+
+    def _on_applied(self, s: MeasSettings, err: str):
+        func_changed = s.func != self.active_ms.func
+        self.active_ms = s
+        if func_changed and self.t:
+            self._log(f"功能切換為 {s.function.label}，清除舊資料（單位不同）")
+            self._clear()
+        self.filter.reset()
+        self.stats.reset()
+        bad = bool(err) and not err.startswith("+0")
+        self.panel.vfd.set_ann("ERROR", bad)
+        if bad:
+            self._log(f"儀器回報錯誤：{err}（按 Shift + ▶ Recall 讀取錯誤佇列）")
+        self.plot.setLabel("left", s.function.label, units=s.function.unit)
+        self.hist.setLabel("bottom", s.function.label, units=s.function.unit)
+        self._update_annunciators()
+        self._update_vfd()
+
+    def _preset(self, key: str):
+        ms = self.ms
+        if key == "normal":
+            self.ms = ms.copy(nplc=10, autozero="ON", hi_z=False, samples=1, trig_delay=None, display=True,
+                              ac_filter=20, aperture=0.1)
+            self.fs = FilterSettings()
+        elif key == "small":
+            self.ms = ms.copy(nplc=100 if ms.function.has_nplc else ms.nplc, autozero="ON",
+                              hi_z=ms.func == "DCV", samples=1, trig_delay=None, display=True,
+                              ac_filter=3, aperture=1.0)
+            self.fs = FilterSettings(mode="moving", window=10, outlier=True, outlier_k=4.0, reset_step=0.05)
+        elif key == "lowac":
+            func = ms.func if ms.func in ("ACV", "ACI") else "ACV"
+            self.ms = ms.copy(func=func, rng=None if func != ms.func else ms.rng, ac_filter=3,
+                              samples=1, trig_delay=None)
+        elif key == "fast":
+            self.ms = ms.copy(nplc=0.02, autozero="OFF", samples=1, trig_delay=0.0, display=False,
+                              ac_filter=200, aperture=0.01)
+            self.fs = FilterSettings()
+        self.filter.configure(self.fs)
+        self._sync_filter_widgets()
+        self._sync_widgets()
+        self._schedule_apply()
+        self._log(f"套用預設：{key}")
+
+    def _reset_instrument(self):
+        self.worker.submit(self.worker.reset)
+        self.ms = MeasSettings()
+        self._sync_widgets()
+        self._schedule_apply()
+
+    # ---- 濾波 ----
+    def _sync_filter_widgets(self):
+        fs = self.fs
+        ws = (self.cb_fmode, self.sp_fwin, self.sp_tau, self.ck_outlier, self.sp_k, self.sp_reset)
+        for wdg in ws:
+            wdg.blockSignals(True)
+        self.cb_fmode.setCurrentIndex(self.cb_fmode.findData(fs.mode))
+        self.sp_fwin.setValue(fs.window)
+        self.sp_tau.setValue(fs.ema_tau)
+        self.ck_outlier.setChecked(fs.outlier)
+        self.sp_k.setValue(fs.outlier_k)
+        self.sp_reset.setValue(fs.reset_step * 100)
+        for wdg in ws:
+            wdg.blockSignals(False)
+        self.sp_fwin.setEnabled(fs.mode in ("moving", "median"))
+        self.sp_tau.setEnabled(fs.mode == "ema")
+        self.sp_k.setEnabled(fs.outlier)
+
+    def _on_filter_widget(self, *_):
+        self.fs = FilterSettings(
+            mode=self.cb_fmode.currentData(), window=self.sp_fwin.value(), ema_tau=self.sp_tau.value(),
+            outlier=self.ck_outlier.isChecked(), outlier_k=self.sp_k.value(),
+            reset_step=self.sp_reset.value() / 100.0)
+        self.filter.configure(self.fs)
+        self._sync_filter_widgets()
+        self._dirty = True
+
+    # ---- 數學 ----
+    def _set_math(self, mode: str):
+        self.math.mode = mode
+        self.unit_override = {"db": "dB", "dbm": "dBm"}.get(mode)
+        self.cb_math.blockSignals(True)
+        self.cb_math.setCurrentIndex(self.cb_math.findData(mode))
+        self.cb_math.blockSignals(False)
+        self.stats.reset()
+        self._update_annunciators()
+        self._update_vfd()
+
+    def _null_take(self):
+        self.math.null_offset = None
+        self._set_math("null")
+
+    # ================================================================ 面板按鍵
+    def _on_key(self, code: str):
+        vfd = self.panel.vfd
+        if code in FUNC_BY_KEY:
+            self.ms = self.ms.copy(func=code, rng=None)
+            if self.math.mode in ("db", "dbm") and code not in ("DCV", "ACV"):
+                self._set_math("off")
+            self._sync_widgets()
+            self._schedule_apply()
+            return
+        if code == "NULL":
+            if self.math.mode == "null":
+                self._set_math("off")
+            else:
+                self.math.null_offset = None
+                self._set_math("null")
+            return
+        if code in ("DB", "DBM"):
+            if self.ms.func not in ("DCV", "ACV"):
+                self._vfd_message("V ONLY")
+                return
+            mode = code.lower()
+            if mode == "db":
+                self.math.db_ref = None
+            self._set_math("off" if self.math.mode == mode else mode)
+            return
+        if code == "MINMAX":
+            self._set_math("off" if self.math.mode == "minmax" else "minmax")
+            self.view = 1 if self.math.mode == "minmax" else 0
+            self._update_vfd()
+            return
+        if code in ("LEFT", "RIGHT"):
+            self.view = (self.view + (1 if code == "RIGHT" else -1)) % len(VIEWS)
+            self._update_vfd()
+            return
+        if code == "MENU":
+            self.tabs.setVisible(not self.tabs.isVisible())
+            return
+        if code == "RECALL":
+            if self.connected:
+                self.worker.submit(self.worker.read_errors)
+            return
+        f = self.ms.function
+        if code in ("DOWN", "UP", "AUTOMAN"):
+            if not f.ranges:
+                self._vfd_message("NO RANGE")
+                return
+            cur = self.ms.rng or guess_range(f, self.last_raw) or f.ranges[0]
+            idx = f.ranges.index(cur) if cur in f.ranges else 0
+            if code == "AUTOMAN":
+                new = None if self.ms.rng else cur
+            else:
+                idx = max(0, min(len(f.ranges) - 1, idx + (1 if code == "UP" else -1)))
+                new = f.ranges[idx]
+            self.ms = self.ms.copy(rng=new)
+            self._sync_widgets()
+            self._schedule_apply()
+            if new:
+                m, p = si_split(new)
+                self._vfd_message(f"{m:g}{VFD_PREFIX.get(p, p)}{f.vfd_unit} RNG")
+            else:
+                self._vfd_message("AUTO RANGE")
+            return
+        if code in ("DIG4", "DIG5", "DIG6"):
+            d = int(code[-1])
+            if f.has_nplc:
+                self.ms = self.ms.copy(nplc=DIGITS_NPLC[d])
+            elif f.key in ("FREQ", "PER"):
+                self.ms = self.ms.copy(aperture={4: 0.01, 5: 0.1, 6: 1.0}[d])
+            else:
+                self._vfd_message("FIXED DIG")
+                return
+            self._sync_widgets()
+            self._schedule_apply()
+            self._vfd_message(f"{d}.5 DIGITS")
+            return
+        if code == "SINGLE":
+            if self.connected and not self.acquiring:
+                vfd.set_ann("Trig", True)
+                QTimer.singleShot(250, lambda: vfd.set_ann("Trig", False))
+                self.worker.submit(self.worker.single)
+            return
+        if code == "AUTOHOLD":
+            self._toggle_acq()
+            return
+        if code == "LOCAL":
+            if self.connected:
+                self.worker.submit(self.worker.disconnect)
+
+    def _update_annunciators(self):
+        vfd = self.panel.vfd
+        f = self.ms.function
+        vfd.set_ann("Rmt", self.connected)
+        vfd.set_ann("Man", self.ms.rng is not None)
+        vfd.set_ann("Hold", self.connected and not self.acquiring)
+        vfd.set_ann("Math", self.math.mode != "off")
+        vfd.set_ann("4W", f.key == "OHM4")
+        vfd.set_ann(")))", f.key == "CONT")
+        vfd.set_ann("▶|", f.key == "DIOD")
+        vfd.set_ann("Mem", self._autosave is not None)
+        term = {"OHM4": {"HI", "LO", "SHI", "SLO"}, "DCI": {"I", "LO"}, "ACI": {"I", "LO"}}.get(f.key, {"HI", "LO"})
+        self.panel.terminals.set_active(term)
+
+    # ================================================================ 讀值處理
+    def _on_sample(self, ts: float, v: float, n: int):
+        vfd = self.panel.vfd
+        vfd.flash_star()
+        vfd.set_ann("Adrs", True)
+        QTimer.singleShot(80, lambda: vfd.set_ann("Adrs", False))
+        if self.t_start is None:
+            self.t_start = ts
+        el = ts - self.t_start
+        ovl = abs(v) >= OVERLOAD
+        raw = math.nan if ovl else v
+        filt, is_out = self.filter.process(raw)
+        disp, uo = apply_math(self.math, filt)
+        if self.math.mode == "null" and self.math.null_offset is not None:
+            self.ed_null.blockSignals(True)
+            self.ed_null.setValue(self.math.null_offset)
+            self.ed_null.blockSignals(False)
+        if self.math.mode == "db" and self.math.db_ref is not None:
+            self.ed_dbref.blockSignals(True)
+            self.ed_dbref.setValue(abs(self.math.db_ref))
+            self.ed_dbref.blockSignals(False)
+        self.unit_override = uo
+        self.last_raw = v
+        self.last_disp = math.inf if ovl else disp
+        self.t.append(el); self.raw.append(raw); self.proc.append(disp); self.outl.append(is_out)
+        if not is_out:
+            self.stats.add(disp)
+        now = time.monotonic()
+        self._rate_marks.append(now)
+        self._rate_marks = [x for x in self._rate_marks if now - x < 5.0]
+        if self._autosave_w:
+            self._autosave_w.writerow([datetime.fromtimestamp(ts).isoformat(timespec="milliseconds"),
+                                       f"{el:.3f}", repr(v), repr(filt), repr(disp),
+                                       uo or self.active_ms.function.unit, self.active_ms.func,
+                                       int(is_out), n])
+            self._autosave.flush()
+        self._dirty = True
+        self._update_vfd()
+        self._update_stats()
+
+    def _cur_unit(self) -> str:
+        return self.unit_override or self.active_ms.function.unit
+
+    def _update_vfd(self):
+        vfd = self.panel.vfd
+        if not self.connected:
+            return
+        s = self.active_ms
+        view = VIEWS[self.view]
+        vfd.set_tag(view)
+        st = self.stats
+        if view == "N":
+            vfd.set_reading(str(st.n), "RDGS")
+            return
+        if view == "":
+            if not self.t:
+                vfd.set_reading("-----", s.function.vfd_unit)
+                return
+            v = OVERLOAD if self.last_disp == math.inf else self.last_disp
+        elif st.n == 0:
+            vfd.set_reading("-----", "")
+            return
+        else:
+            v = {"MIN": st.min, "MAX": st.max, "AVG": st.mean, "SDEV": st.std}[view]
+        force = None
+        if s.function.ranges and (self.math.mode == "null" or view == "SDEV"):
+            force = s.rng or guess_range(s.function, self.last_raw)
+        main, unit = vfd_format(v, s, self.unit_override, force)
+        vfd.set_reading(main, unit)
+
+    def _update_stats(self):
+        st = self.stats
+        u = self._cur_unit()
+        T = self.tiles
+        T["筆數"].set(str(len(self.t)))
+        T["剔除"].set(str(self.filter.rejected))
+        if len(self._rate_marks) > 1:
+            span = self._rate_marks[-1] - self._rate_marks[0]
+            T["速率"].set(f"{(len(self._rate_marks) - 1) / span:.2f} /s" if span > 0 else "-")
+        if st.n == 0:
+            return
+        log_unit = u in ("dB", "dBm")
+        fmt = (lambda x: f"{x:+.4f} {u}") if log_unit else (lambda x: si_format(x, u, 6))
+        T["平均"].set(fmt(st.mean))
+        T["標準差"].set(f"{st.std:.4f} {u}" if log_unit else si_format(st.std, u, 3))
+        T["穩定度"].set(f"{st.ppm:.2f} ppm" if st.ppm is not None and not log_unit else "-")
+        T["最小"].set(fmt(st.min))
+        T["最大"].set(fmt(st.max))
+        T["峰峰值"].set(f"{st.max - st.min:.4f} {u}" if log_unit else si_format(st.max - st.min, u, 3))
+
+    def _refresh_plot(self):
+        if not self._dirty:
+            return
+        self._dirty = False
+        n = len(self.t)
+        win = self.sp_window.value()
+        i0 = max(0, n - win) if win else 0
+        t = np.asarray(self.t[i0:], dtype=float)
+        p = np.asarray(self.proc[i0:], dtype=float)
+        filtering = self.fs.mode != "none" or self.fs.outlier
+        same_units = self.math.mode in ("off", "minmax", "null")
+        r = np.asarray(self.raw[i0:], dtype=float)
+        if self.math.mode == "null" and self.math.null_offset is not None:
+            r = r - self.math.null_offset
+        if self.ck_raw.isChecked() and filtering and same_units:
+            self.curve_raw.setData(t, r, connect="finite")
+        else:
+            self.curve_raw.setData([], [])
+        self.curve.setData(t, p, connect="finite")
+        o = np.asarray(self.outl[i0:], dtype=bool)
+        if o.any() and same_units:
+            self.scatter_out.setData(t[o], r[o])
+        else:
+            self.scatter_out.setData([], [])
+        if self.ck_mean.isChecked() and self.stats.n:
+            self.mean_line.setValue(self.stats.mean)
+            self.mean_line.show()
+        else:
+            self.mean_line.hide()
+        if self.chart_tabs.currentIndex() == 1:
+            self._refresh_hist(p)
+
+    def _refresh_hist(self, p: np.ndarray):
+        p = p[np.isfinite(p)]
+        if p.size < 3:
+            self.hist_bars.setOpts(x=[], height=[], width=1)
+            self.hist_fit.setData([], [])
+            return
+        bins = int(min(80, max(10, math.sqrt(p.size) * 2)))
+        h, edges = np.histogram(p, bins=bins)
+        w = edges[1] - edges[0] if edges[1] > edges[0] else 1e-12
+        centers = (edges[:-1] + edges[1:]) / 2
+        self.hist_bars.setOpts(x=centers, height=h, width=w * 0.92)
+        mu, sd = float(p.mean()), float(p.std(ddof=1))
+        if sd > 0:
+            xs = np.linspace(edges[0], edges[-1], 200)
+            ys = p.size * w / (sd * math.sqrt(2 * math.pi)) * np.exp(-0.5 * ((xs - mu) / sd) ** 2)
+            self.hist_fit.setData(xs, ys)
+        else:
+            self.hist_fit.setData([], [])
+
+    # ================================================================ 資料
     def _open_autosave(self, path):
         self._autosave = open(path, "w", newline="", encoding="utf-8")
         self._autosave_w = csv.writer(self._autosave)
-        self._autosave_w.writerow(["timestamp", "elapsed_s", "value", "unit", "function"])
+        self._autosave_w.writerow(["timestamp", "elapsed_s", "raw", "filtered", "display", "unit",
+                                   "function", "outlier", "block_n"])
         self._log(f"即時寫入：{path}")
+        self._update_annunciators()
 
     def _close_autosave(self):
         if self._autosave:
             self._autosave.close()
             self._log("CSV 已關閉")
         self._autosave = self._autosave_w = None
-
-    def _on_sample(self, ts: float, v: float):
-        if self.t_start is None:
-            self.t_start = ts
-        el = ts - self.t_start
-        self.lb_value.setText(si_format(v, self.unit, 6))
-        self.lb_raw.setText(f"{v:+.8E} {self.unit}   {datetime.fromtimestamp(ts):%H:%M:%S.%f}"[:-3])
-        if abs(v) >= OVERLOAD:
-            v = math.nan
-        self.data_t.append(el)
-        self.data_v.append(v)
-        if self._autosave_w:
-            self._autosave_w.writerow([datetime.fromtimestamp(ts).isoformat(timespec="milliseconds"),
-                                       f"{el:.3f}", repr(v), self.unit, self.cb_func.currentData()])
-            self._autosave.flush()
-        self.curve.setData(self.data_t, self.data_v, connect="finite")
-        self._update_stats()
-
-    def _update_stats(self):
-        vals = [x for x in self.data_v if x == x]
-        n = len(vals)
-        st = self.stat_labels
-        st["筆數"].setText(str(len(self.data_v)))
-        if not n:
-            return
-        mean = sum(vals) / n
-        sd = math.sqrt(sum((x - mean) ** 2 for x in vals) / (n - 1)) if n > 1 else 0.0
-        lo, hi = min(vals), max(vals)
-        u = self.unit
-        st["平均"].setText(si_format(mean, u, 6))
-        st["標準差"].setText(si_format(sd, u, 3) + (f"  ({sd / abs(mean) * 1e6:.1f} ppm)" if mean else ""))
-        st["最小"].setText(si_format(lo, u, 6))
-        st["最大"].setText(si_format(hi, u, 6))
-        st["峰峰值"].setText(si_format(hi - lo, u, 3))
+        self._update_annunciators()
 
     def _clear(self):
-        self.data_t.clear(); self.data_v.clear(); self.t_start = None
-        self.curve.setData([], [])
-        for k, lb in self.stat_labels.items():
-            lb.setText("0" if k == "筆數" else "-")
-        self.lb_value.setText("---"); self.lb_raw.setText("")
+        self.t.clear(); self.raw.clear(); self.proc.clear(); self.outl.clear()
+        self.t_start = None
+        self.stats.reset()
+        self.filter.reset()
+        self._rate_marks.clear()
+        for k, tile in self.tiles.items():
+            tile.set("0" if k in ("筆數", "剔除") else "-")
+        self.curve.setData([], []); self.curve_raw.setData([], []); self.scatter_out.setData([], [])
+        self.hist_bars.setOpts(x=[], height=[], width=1); self.hist_fit.setData([], [])
+        self.mean_line.hide()
+        self._update_vfd()
 
     def _export(self):
-        if not self.data_v:
+        if not self.t:
             QMessageBox.information(self, "沒有資料", "目前沒有資料可匯出。")
             return
         path, _ = QFileDialog.getSaveFileName(
             self, "匯出 CSV", f"34401A_{datetime.now():%Y%m%d_%H%M%S}.csv", "CSV (*.csv)")
         if not path:
             return
+        s = self.active_ms
         with open(path, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
-            w.writerow(["timestamp", "elapsed_s", "value", "unit"])
-            for t, v in zip(self.data_t, self.data_v):
+            w.writerow([f"# {self.lb_idn.text()}"])
+            w.writerow([f"# func={s.func} range={s.rng or 'AUTO'} nplc={s.nplc:g} az={s.autozero} "
+                        f"hiZ={s.hi_z} acfilter={s.ac_filter} aperture={s.aperture:g} samples={s.samples} "
+                        f"filter={self.fs.mode} outlier={self.fs.outlier} math={self.math.mode}"])
+            w.writerow(["timestamp", "elapsed_s", "raw", "display", "unit", "outlier"])
+            for t, r, p, o in zip(self.t, self.raw, self.proc, self.outl):
                 w.writerow([datetime.fromtimestamp(self.t_start + t).isoformat(timespec="milliseconds"),
-                            f"{t:.3f}", repr(v), self.unit])
-        self._log(f"已匯出 {len(self.data_v)} 筆 → {path}")
+                            f"{t:.3f}", repr(r), repr(p), self._cur_unit(), int(o)])
+        self._log(f"已匯出 {len(self.t)} 筆 → {path}")
 
     def _send_scpi(self):
         cmd = self.ed_cmd.text().strip()
@@ -528,11 +1220,44 @@ class MainWindow(QMainWindow):
         super().closeEvent(ev)
 
 
+# --------------------------------------------------------------------------- 主題
+DARK_QSS = """
+QMainWindow, QWidget { background: #0d1117; color: #e6edf3; font-size: 13px; }
+QGroupBox { border: 1px solid #30363d; border-radius: 6px; margin-top: 14px; padding-top: 6px; }
+QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #8b949e; }
+QTabWidget::pane { border: 1px solid #30363d; border-radius: 6px; top: -1px; }
+QTabBar::tab { background: #161b22; color: #8b949e; padding: 6px 12px; border: 1px solid #30363d;
+               border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 2px; }
+QTabBar::tab:selected { background: #0d1117; color: #e6edf3; }
+QPushButton { background: #21262d; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; }
+QPushButton:hover { background: #30363d; }
+QPushButton:disabled { color: #6e7681; }
+QPushButton#Primary { background: #238636; border-color: #2ea043; color: white; font-weight: 600; }
+QPushButton#Primary:hover { background: #2ea043; }
+QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit { background: #161b22; border: 1px solid #30363d;
+               border-radius: 5px; padding: 4px 6px; }
+QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled { color: #6e7681; }
+QPlainTextEdit { background: #010409; border: 1px solid #30363d; border-radius: 6px;
+                 font-family: Menlo, Consolas, monospace; font-size: 12px; }
+#StatTile { background: #161b22; border: 1px solid #30363d; border-radius: 6px; }
+QScrollArea { border: none; }
+QSplitter::handle { background: #161b22; }
+"""
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("CareLite DMM")
+    app.setStyle("Fusion")
+    pal = app.palette()
+    pal.setColor(QPalette.Window, QColor("#0d1117"))
+    pal.setColor(QPalette.WindowText, QColor("#e6edf3"))
+    app.setPalette(pal)
+    app.setStyleSheet(DARK_QSS)
     w = MainWindow()
     w.show()
+    w.raise_()
+    w.activateWindow()
     sys.exit(app.exec())
 
 

@@ -41,7 +41,7 @@ def main() -> int:
         t.open()
         dmm = Agilent34401A(t)
         print("IDN：", dmm.idn())
-        dmm.configure(a.func, None, 10 if FUNC_BY_KEY[a.func].nplc_cmd else None)
+        dmm.configure(a.func, None, 10 if FUNC_BY_KEY[a.func].has_nplc else None)
         for i in range(a.n):
             t0 = time.monotonic()
             v = dmm.read()

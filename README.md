@@ -6,12 +6,42 @@
 
 ## 功能
 
-- 自動偵測串口，CareLite 排第一順位
-- 支援 DCV / ACV / 2W・4W 電阻 / DCI / ACI / 頻率 / 週期 / 通斷 / 二極體
-- 可選量程、NPLC 積分時間
-- 單次讀取、定時連續擷取（可設筆數上限），即時趨勢圖
-- 統計：平均、標準差（含 ppm）、最小、最大、峰峰值
-- 匯出 CSV，也可以在擷取時即時寫入 CSV（長時間記錄不怕當機遺失）
+### 仿 34401A 前面板
+- **VFD 顯示器**：14 段字型帶未點亮段的殘影，依量程和位數固定小數位（例如 100 mV 量程 6½ 位 → `+004.1700 mVDC`）
+- **狀態指示燈**：`*`（取樣）、Adrs、Rmt、Man、Trig、Hold、Mem、Math、ERROR、Shift、4W、)))、▶|
+- **按鍵**：配置參照實機，藍色 **Shift** 第二功能
+
+| 鍵 | 功能 | Shift + 鍵 |
+|---|---|---|
+| DC V / AC V / Ω 2W / Freq / Cont | 切換量測功能 | DC I / AC I / Ω 4W / Period / ▶\| |
+| Null | 歸零（相對值） | dB |
+| Min Max | 重新開始 MIN/MAX/AVG 統計 | dBm |
+| ◀ ▶ | 切換 VFD 顯示：讀值 / MIN / MAX / AVG / SDEV / N | Menu On/Off（顯示或隱藏參數面板）/ Recall（讀取錯誤佇列） |
+| ▼ ▲ Auto/Man | 量程下降 / 上升 / 自動 | 4½ / 5½ / 6½ 位 |
+| Single | 單次觸發 | Auto/Hold（連續擷取 / 暫停） |
+| Shift | — | Local（交還面板控制） |
+| Power | 連線 / 中斷連線 | |
+
+### 小訊號量測參數（儀器端）
+- **積分時間** 0.02 / 0.2 / 1 / 10 / 100 NPLC
+- **自動歸零** ON / OFF / ONCE
+- **輸入阻抗** 10 MΩ 或 >10 GΩ（DCV 100 mV / 1 V / 10 V 量程；量測高阻抗訊號源時避免負載誤差）
+- **AC 濾波器** 3 / 20 / 200 Hz
+- **頻率閘門時間** 10 ms / 100 ms / 1 s
+- **觸發延遲**
+- **每點取樣數**：區塊平均，儀器連續取 N 筆後由電腦平均
+- **關閉儀器面板顯示**，可以稍微加快讀取
+- **快速預設**：一般量測、小訊號 / 高精度、低頻 AC、快速擷取
+
+### 電腦端處理
+- **數位濾波**：移動平均、移動中位數、指數平均（EMA），可設定跳動重置門檻
+- **離群值剔除**：Hampel 濾波（以中位數 ± k × MAD 估計），被剔除的點會在圖上標紅
+- **數學運算**：Null、dB（相對）、dBm（可選參考阻抗）、Min/Max
+- **統計**：平均、標準差、ppm 穩定度、最小、最大、峰峰值、剔除數、取樣速率
+- **圖表**：趨勢圖（原始 + 濾波後 + 平均線），直方圖附常態分布擬合
+- **CSV**：可以事後匯出（檔頭含完整量測設定），也可以在擷取時即時寫入
+
+### 其他
 - SCPI 主控台：`?` 結尾的指令會讀回應，`++` 開頭的指令直接送給轉接卡
 - 內建 34401A 模擬器，沒有接硬體也能操作
 
@@ -21,7 +51,7 @@
 
 ```bash
 uv sync
-uv run carelite-dmm            # GUI
+uv run carelite-dmm            # GUI（macOS 也可在 Finder 雙擊 run.command）
 uv run carelite-dmm-cli --list # 列出串口
 uv run carelite-dmm-cli --addr 15 -n 5   # 命令列連線測試（位址依儀器面板）
 uv run carelite-dmm-cli --sim            # 模擬器
@@ -44,6 +74,16 @@ PyInstaller 不能跨平台編譯，要在哪個系統用，就在哪個系統�
 1. 按 `Shift` + `I/O Menu`，把 **INTERFACE** 設為 `HP-IB / 488`（不能是 RS-232）
 2. **HP-IB ADDR** 出廠預設是 `22`，但**一定要看面板實際顯示的值**（這台是 `15`），GUI 的 GPIB 位址要跟這裡一致
 3. **LANGUAGE** 設為 `SCPI`
+
+## 字型授權
+
+VFD 字型使用 [DSEG](https://github.com/keshikan/DSEG)（DSEG14 Classic Bold），授權為 SIL Open Font License 1.1，授權全文見 `carelite_dmm/fonts/DSEG-LICENSE.txt`。
+
+## 測試
+
+```bash
+uv run --with pytest pytest -q
+```
 
 ## CareLite 韌體的特性與注意事項
 

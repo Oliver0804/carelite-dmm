@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 from .transport import Transport
 
@@ -13,23 +13,26 @@ OVERLOAD = 9.0e37  # 34401A 超量程回傳 +9.90000000E+37
 class Function:
     key: str
     label: str
-    conf: str            # CONF 指令
-    unit: str
-    ranges: tuple        # 可選量程（空 = 只能自動）
-    nplc_cmd: str | None  # 支援 NPLC 才有
+    conf: str              # CONF 指令
+    unit: str              # 計算用單位
+    vfd_unit: str          # VFD 顯示的單位字樣（34401A 風格）
+    ranges: tuple          # 可選量程（空 = 只能自動）
+    sense: str | None      # SENSe 子系統前綴（NPLC、量程用）
+    has_nplc: bool = False
+    has_autozero: bool = False
 
 
 FUNCTIONS: list[Function] = [
-    Function("DCV", "DC 電壓", "CONF:VOLT:DC", "V", (0.1, 1, 10, 100, 1000), "VOLT:DC:NPLC"),
-    Function("ACV", "AC 電壓", "CONF:VOLT:AC", "V", (0.1, 1, 10, 100, 750), None),
-    Function("OHM2", "電阻 2W", "CONF:RES", "Ω", (100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8), "RES:NPLC"),
-    Function("OHM4", "電阻 4W", "CONF:FRES", "Ω", (100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8), "FRES:NPLC"),
-    Function("DCI", "DC 電流", "CONF:CURR:DC", "A", (0.01, 0.1, 1, 3), "CURR:DC:NPLC"),
-    Function("ACI", "AC 電流", "CONF:CURR:AC", "A", (1, 3), None),
-    Function("FREQ", "頻率", "CONF:FREQ", "Hz", (), None),
-    Function("PER", "週期", "CONF:PER", "s", (), None),
-    Function("CONT", "通斷", "CONF:CONT", "Ω", (), None),
-    Function("DIOD", "二極體", "CONF:DIOD", "V", (), None),
+    Function("DCV", "DC 電壓", "CONF:VOLT:DC", "V", "VDC", (0.1, 1, 10, 100, 1000), "VOLT:DC", True, True),
+    Function("ACV", "AC 電壓", "CONF:VOLT:AC", "V", "VAC", (0.1, 1, 10, 100, 750), "VOLT:AC"),
+    Function("OHM2", "電阻 2W", "CONF:RES", "Ω", "OHM", (100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8), "RES", True, True),
+    Function("OHM4", "電阻 4W", "CONF:FRES", "Ω", "OHM", (100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8), "FRES", True, True),
+    Function("DCI", "DC 電流", "CONF:CURR:DC", "A", "ADC", (0.01, 0.1, 1, 3), "CURR:DC", True, True),
+    Function("ACI", "AC 電流", "CONF:CURR:AC", "A", "AAC", (1, 3), "CURR:AC"),
+    Function("FREQ", "頻率", "CONF:FREQ", "Hz", "HZ", (), "FREQ"),
+    Function("PER", "週期", "CONF:PER", "s", "SEC", (), "PER"),
+    Function("CONT", "通斷", "CONF:CONT", "Ω", "OHM", (), None),
+    Function("DIOD", "二極體", "CONF:DIOD", "V", "VDC", (), None),
 ]
 FUNC_BY_KEY = {f.key: f for f in FUNCTIONS}
 # CONF? 回報的功能名稱
@@ -38,10 +41,74 @@ CONF_TAG = {
     "ACI": "CURR:AC", "FREQ": "FREQ", "PER": "PER", "CONT": "CONT", "DIOD": "DIOD",
 }
 NPLC_CHOICES = (0.02, 0.2, 1, 10, 100)
+# 34401A 面板的 4½/5½/6½ 位數對應的 NPLC（使用手冊 Table：Integration Time vs Resolution）
+DIGITS_NPLC = {4: 0.02, 5: 1.0, 6: 10.0}
+AC_FILTERS = (3, 20, 200)          # DET:BAND，Hz（慢 / 中 / 快）
+APERTURES = (0.01, 0.1, 1.0)       # FREQ/PER 閘門時間，s
+AUTOZERO = ("ON", "OFF", "ONCE")
+
+
+@dataclass
+class MeasSettings:
+    func: str = "DCV"
+    rng: float | None = None          # None = 自動量程
+    nplc: float = 10.0
+    autozero: str = "ON"
+    hi_z: bool = False                # DCV 100mV/1V/10V 量程時使用 >10 GΩ 輸入阻抗
+    ac_filter: int = 20
+    aperture: float = 0.1
+    trig_delay: float | None = None   # None = 自動延遲
+    samples: int = 1                  # 每次 READ? 取樣數（電腦端平均成一點）
+    display: bool = True
+
+    def copy(self, **kw) -> "MeasSettings":
+        return replace(self, **kw)
+
+    @property
+    def function(self) -> Function:
+        return FUNC_BY_KEY[self.func]
+
+    @property
+    def digits(self) -> int:
+        """依 NPLC 推算面板顯示位數（4/5/6 代表 4½/5½/6½）。"""
+        f = self.function
+        if f.key in ("ACV", "ACI"):
+            return 6 if self.ac_filter <= 20 else 5
+        if f.key in ("FREQ", "PER"):
+            return {0.01: 4, 0.1: 5, 1.0: 6}.get(self.aperture, 5)
+        if not f.has_nplc:
+            return 5
+        return 4 if self.nplc < 1 else 5 if self.nplc < 10 else 6
+
+    def est_sample_time(self) -> float:
+        """單一讀值大約需要的時間（秒），用來估算逾時。"""
+        f = self.function
+        if f.has_nplc:
+            t = self.nplc / 50.0 * (2 if self.autozero == "ON" else 1) + 0.01
+        elif f.key in ("ACV", "ACI"):
+            t = {3: 1.7, 20: 0.15, 200: 0.03}[self.ac_filter]
+        elif f.key in ("FREQ", "PER"):
+            t = self.aperture + 0.05
+        else:
+            t = 0.05
+        return t + (self.trig_delay or 0)
 
 
 def format_range(f: Function, r: float) -> str:
     return si_format(r, f.unit, digits=3).replace(".000", "").replace(".00", "")
+
+
+PREFIXES = [(1e9, "G"), (1e6, "M"), (1e3, "k"), (1, ""), (1e-3, "m"), (1e-6, "µ"), (1e-9, "n")]
+
+
+def si_split(value: float) -> tuple[float, str]:
+    a = abs(value)
+    if a == 0:
+        return 0.0, ""
+    for scale, p in PREFIXES:
+        if a >= scale * 0.9999995:
+            return value / scale, p
+    return value / 1e-9, "n"
 
 
 def si_format(value: float, unit: str, digits: int = 6) -> str:
@@ -50,29 +117,22 @@ def si_format(value: float, unit: str, digits: int = 6) -> str:
         return "---"
     if abs(value) >= OVERLOAD:
         return "OVLD"
-    prefixes = [(1e9, "G"), (1e6, "M"), (1e3, "k"), (1, ""), (1e-3, "m"), (1e-6, "µ"), (1e-9, "n")]
-    a = abs(value)
-    for scale, p in prefixes:
-        if a >= scale:
-            break
-    else:
-        scale, p = 1e-9, "n"
-    if a == 0:
-        scale, p = 1, ""
-    return f"{value / scale:.{digits}f} {p}{unit}"
+    m, p = si_split(value)
+    return f"{m:.{digits}f} {p}{unit}"
 
 
 class Agilent34401A:
     def __init__(self, transport: Transport):
         self.t = transport
-        self.func: Function = FUNC_BY_KEY["DCV"]
-        self.nplc: float | None = 10.0
+        self.s = MeasSettings()
+
+    @property
+    def func(self) -> Function:
+        return self.s.function
 
     @property
     def read_timeout(self) -> float:
-        # 100 NPLC @50Hz = 2 s，自動歸零時加倍，再留餘裕
-        n = self.nplc if (self.func.nplc_cmd and self.nplc) else 10
-        return max(3.0, n / 50.0 * 2.5 + 1.5)
+        return max(3.0, self.s.est_sample_time() * self.s.samples * 1.5 + 2.0)
 
     def idn(self) -> str:
         return self.t.query("*IDN?", 3.0)
@@ -80,43 +140,74 @@ class Agilent34401A:
     def reset(self) -> None:
         self.t.write("*RST")
         self.t.write("*CLS")
+        self.s = MeasSettings()
 
-    def remote(self) -> None:
-        self.t.write("SYST:REM")
-
+    # ---- 設定 ----
     def configure(self, func_key: str, rng: float | None = None, nplc: float | None = None,
                   verify: bool = True) -> None:
-        """設定功能／量程／NPLC，並以 CONF? 回讀確認（不符則重送一次）。"""
-        for attempt in range(2):
-            self._send_conf(func_key, rng, nplc)
-            if not verify:
-                return
-            got = self.current_function()
-            if got == CONF_TAG[func_key]:
-                return
-        raise ValueError(f"設定未生效：要求 {func_key}，儀器回報 {got}")
+        """相容舊介面：只改功能／量程／NPLC。"""
+        self.apply(self.s.copy(func=func_key, rng=rng, nplc=nplc or self.s.nplc), verify=verify)
+
+    def apply(self, s: MeasSettings, verify: bool = True) -> list[str]:
+        """把整組設定寫進儀器，回傳實際送出的指令（供紀錄）。"""
+        for _ in range(2):
+            sent = self._send_settings(s)
+            if not verify or self.current_function() == CONF_TAG[s.func]:
+                self.s = s
+                return sent
+        raise ValueError(f"設定未生效：要求 {s.func}，儀器回報 {self.current_function()}")
+
+    def _send_settings(self, s: MeasSettings) -> list[str]:
+        f = s.function
+        cmds: list[str] = []
+        if f.ranges:
+            cmds.append(f"{f.conf} {('%g' % s.rng) if s.rng else 'AUTO'}")
+        else:
+            cmds.append(f.conf)
+        if f.has_nplc:
+            cmds.append(f"{f.sense}:NPLC {s.nplc:g}")
+        if f.has_autozero:
+            cmds.append(f"ZERO:AUTO {s.autozero}")
+        if f.key == "DCV":
+            cmds.append(f"INP:IMP:AUTO {'ON' if s.hi_z else 'OFF'}")
+        if f.key in ("ACV", "ACI"):
+            cmds.append(f"DET:BAND {s.ac_filter}")
+        if f.key in ("FREQ", "PER"):
+            cmds.append(f"{f.sense}:APER {s.aperture:g}")
+        cmds.append("TRIG:DEL:AUTO ON" if s.trig_delay is None else f"TRIG:DEL {s.trig_delay:g}")
+        cmds.append(f"SAMP:COUN {max(1, s.samples)}")
+        cmds.append("DISP ON" if s.display else "DISP OFF")
+        for c in cmds:
+            self.t.write(c)
+        return cmds
 
     def current_function(self) -> str:
         """CONF? 回傳如 "VOLT +1.0E+01,+3.0E-05"，取出功能名稱。"""
         return self.t.query("CONF?", 3.0).strip().strip('"').split(" ")[0]
 
-    def _send_conf(self, func_key: str, rng: float | None, nplc: float | None) -> None:
-        f = FUNC_BY_KEY[func_key]
-        if f.ranges:
-            self.t.write(f"{f.conf} {('%g' % rng) if rng else 'AUTO'}")
-        else:
-            self.t.write(f.conf)
-        if f.nplc_cmd and nplc:
-            self.t.write(f"{f.nplc_cmd} {nplc:g}")
-        self.func = f
-        self.nplc = nplc
+    def current_range(self) -> float | None:
+        f = self.func
+        if not f.sense or not f.ranges:
+            return None
+        try:
+            return float(self.t.query(f"{f.sense}:RANG?", 2.0))
+        except ValueError:
+            return None
 
-    def read(self) -> float:
+    # ---- 量測 ----
+    def read_block(self) -> list[float]:
         raw = self.t.query("READ?", self.read_timeout)
         try:
-            return float(raw.split(",")[0])
+            return [float(x) for x in raw.split(",") if x.strip()]
         except ValueError as e:
             raise ValueError(f"無法解析讀值：{raw!r}") from e
+
+    def read(self) -> float:
+        vals = self.read_block()
+        good = [v for v in vals if abs(v) < OVERLOAD]
+        if not good:
+            return vals[0]
+        return sum(good) / len(good)
 
     def error(self) -> str:
         return self.t.query("SYST:ERR?", 2.0)

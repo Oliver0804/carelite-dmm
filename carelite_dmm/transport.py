@@ -147,7 +147,7 @@ class PrologixLikeTransport(Transport):
         cmds = ["++mode 1", f"++addr {self.address}", "++auto 0", "++eoi 1"]
         if self.flavor == "carelite":
             # ++eos 的 0/1 意義在 CareLite 韌體中未文件化，維持預設不動
-            cmds += ["++read_tmo_ms 5000"]
+            cmds += ["++read_tmo_ms 9999"]
         else:
             cmds += ["++eos 2", "++read_tmo_ms 3000"]
         for c in cmds:
@@ -222,6 +222,7 @@ class SimTransport(Transport):
         self.address = address
         self.func = "VOLT"
         self.nplc = 10.0
+        self.samples = 1
         self.t0 = time.monotonic()
         self.lock = threading.Lock()
         self.errors: list[str] = []
@@ -242,8 +243,13 @@ class SimTransport(Transport):
                     self.nplc = float(p.split()[-1])
                 except ValueError:
                     pass
+            elif p.startswith("SAMP:COUN"):
+                try:
+                    self.samples = max(1, int(float(p.split()[-1])))
+                except ValueError:
+                    pass
             elif p == "*RST":
-                self.func, self.nplc = "VOLT", 10.0
+                self.func, self.nplc, self.samples = "VOLT", 10.0, 1
 
     def _value(self) -> float:
         t = time.monotonic() - self.t0
@@ -270,8 +276,8 @@ class SimTransport(Transport):
         if c == "*IDN?":
             return "HEWLETT-PACKARD,34401A,0,11-5-2 (SIMULATED)"
         if c in ("READ?", "MEAS?", "FETC?"):
-            time.sleep(min(self.nplc / 60.0, 2.0) + 0.01)
-            return f"{self._value():+.8E}"
+            time.sleep(min(self.nplc / 60.0 * self.samples, 2.0) + 0.01)
+            return ",".join(f"{self._value():+.8E}" for _ in range(self.samples))
         if c.startswith("SYST:ERR"):
             return self.errors.pop(0) if self.errors else '+0,"No error"'
         if c == "CONF?":
