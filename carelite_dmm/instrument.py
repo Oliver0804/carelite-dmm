@@ -25,13 +25,13 @@ class Function:
 FUNCTIONS: list[Function] = [
     Function("DCV", "DC 電壓", "CONF:VOLT:DC", "V", "VDC", (0.1, 1, 10, 100, 1000), "VOLT:DC", True, True),
     Function("ACV", "AC 電壓", "CONF:VOLT:AC", "V", "VAC", (0.1, 1, 10, 100, 750), "VOLT:AC"),
-    Function("OHM2", "電阻 2W", "CONF:RES", "Ω", "OHM", (100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8), "RES", True, True),
-    Function("OHM4", "電阻 4W", "CONF:FRES", "Ω", "OHM", (100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8), "FRES", True, True),
+    Function("OHM2", "電阻 2W", "CONF:RES", "Ω", "Ω", (100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8), "RES", True, True),
+    Function("OHM4", "電阻 4W", "CONF:FRES", "Ω", "Ω", (100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8), "FRES", True, True),
     Function("DCI", "DC 電流", "CONF:CURR:DC", "A", "ADC", (0.01, 0.1, 1, 3), "CURR:DC", True, True),
     Function("ACI", "AC 電流", "CONF:CURR:AC", "A", "AAC", (1, 3), "CURR:AC"),
-    Function("FREQ", "頻率", "CONF:FREQ", "Hz", "HZ", (), "FREQ"),
+    Function("FREQ", "頻率", "CONF:FREQ", "Hz", "Hz", (), "FREQ"),
     Function("PER", "週期", "CONF:PER", "s", "SEC", (), "PER"),
-    Function("CONT", "通斷", "CONF:CONT", "Ω", "OHM", (), None),
+    Function("CONT", "通斷", "CONF:CONT", "Ω", "Ω", (), None),
     Function("DIOD", "二極體", "CONF:DIOD", "V", "VDC", (), None),
 ]
 FUNC_BY_KEY = {f.key: f for f in FUNCTIONS}

@@ -1,4 +1,4 @@
-"""仿 34401A 實體面板的元件：VFD 顯示器、按鍵（含藍色 Shift 第二功能）、輸入端子。"""
+"""仿 34401A 實體面板的元件：VFD 顯示器、分組按鍵（含藍色 Shift 第二功能）、輸入端子、連線鍵。"""
 
 from __future__ import annotations
 
@@ -6,11 +6,11 @@ from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QLinearGradient, QPainter, QPainterPath,
-    QPen, QRadialGradient,
+    QColor, QFont, QFontDatabase, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen,
+    QRadialGradient,
 )
 from PySide6.QtWidgets import (
-    QAbstractButton, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget,
+    QAbstractButton, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 _FONT_FAMILY: str | None = None
@@ -25,23 +25,35 @@ def vfd_font_family() -> str:
     return _FONT_FAMILY
 
 
+def ui_font(px: int, bold: bool = False) -> QFont:
+    f = QFont()
+    f.setFamilies(["Helvetica Neue", "Segoe UI", "Arial", "sans-serif"])
+    f.setPixelSize(px)
+    f.setBold(bold)
+    return f
+
+
 # 34401A 顯示器下緣的狀態指示燈
 ANNUNCIATORS = ["*", "Adrs", "Rmt", "Man", "Trig", "Hold", "Mem", "Ratio", "Math",
                 "ERROR", "Rear", "Shift", "4W", ")))", "▶|"]
 
-VFD_ON = QColor("#74f7dc")
-VFD_GHOST = QColor(116, 247, 220, 22)
-VFD_GLOW = QColor(116, 247, 220, 55)
+VFD_ON = QColor("#7cf5dc")
+VFD_GHOST = QColor(124, 245, 220, 13)
+VFD_ANN_OFF = QColor(124, 245, 220, 30)
+VFD_GLOW = QColor(124, 245, 220, 50)
+SHIFT_BLUE = QColor("#2f6fb5")
+INK = QColor("#2b2d30")
 
 
+# ============================================================== VFD
 class VfdDisplay(QWidget):
-    """真空螢光顯示器（VFD）：段碼殘影＋發光字＋狀態指示燈。"""
+    """真空螢光顯示器：14 段數字（含未點亮段殘影）＋ 單位 ＋ 狀態指示燈。"""
 
-    N_POS = 10  # 主顯示的字元格數（不含小數點）
+    N_POS = 9  # 主顯示字元格數（不含小數點）
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(560, 130)
+        self.setMinimumSize(560, 128)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._main = ""
         self._unit = ""
@@ -53,7 +65,7 @@ class VfdDisplay(QWidget):
         self.family = vfd_font_family()
 
     def sizeHint(self):
-        return QSize(640, 140)
+        return QSize(700, 136)
 
     # ---- API ----
     def set_powered(self, on: bool):
@@ -75,10 +87,7 @@ class VfdDisplay(QWidget):
         self.update()
 
     def set_ann(self, name: str, on: bool):
-        if on:
-            self._ann.add(name)
-        else:
-            self._ann.discard(name)
+        (self._ann.add if on else self._ann.discard)(name)
         self.update()
 
     def ann(self, name: str) -> bool:
@@ -95,92 +104,87 @@ class VfdDisplay(QWidget):
 
     # ---- 繪圖 ----
     @staticmethod
-    def _dseg(text: str) -> str:
-        # DSEG：'!' 是與數字等寬的空白
-        return text.replace(" ", "!")
-
-    @staticmethod
-    def _ghost(text: str) -> str:
-        return "".join(c if c in ".:" else "~" for c in text)
-
-    def _pad(self, text: str, n: int) -> str:
-        visible = sum(1 for c in text if c not in ".:")
-        return "!" * max(0, n - visible) + text
-
-    def _draw_seg_text(self, p: QPainter, text: str, font: QFont, right: float, base: float, lit: bool):
-        fm = QFontMetricsF(font)
-        ghost = self._ghost(text)
-        w = fm.horizontalAdvance(ghost)
-        x = right - w
-        p.setFont(font)
-        p.setPen(VFD_GHOST)
-        p.drawText(QPointF(x, base), ghost)
-        if not lit or not text.strip("!"):
-            return
-        path = QPainterPath()
-        path.addText(QPointF(x, base), font, text)
-        p.setPen(QPen(VFD_GLOW, max(2.0, font.pixelSize() / 14), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    def _glow_path(p: QPainter, path: QPainterPath, width: float):
         p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(VFD_GLOW, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawPath(path)
         p.setPen(Qt.NoPen)
         p.setBrush(VFD_ON)
         p.drawPath(path)
+
+    def _draw_digits(self, p: QPainter, text: str, font: QFont, right: float, base: float):
+        text = text.replace(" ", "!")  # DSEG：'!' 是與數字等寬的空白
+        visible = sum(1 for c in text if c not in ".:")
+        text = "!" * max(0, self.N_POS - visible) + text
+        ghost = "".join(c if c in ".:" else "~" for c in text)
+        fm = QFontMetricsF(font)
+        x = right - fm.horizontalAdvance(ghost)
+        p.setFont(font)
+        p.setPen(VFD_GHOST)
+        p.drawText(QPointF(x, base), ghost)
+        if self._powered and text.strip("!"):
+            path = QPainterPath()
+            path.addText(QPointF(x, base), font, text)
+            self._glow_path(p, path, max(2.0, font.pixelSize() / 13))
 
     def paintEvent(self, ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
 
-        # 外框
+        # 外框（黑色壓克力窗）
         g = QLinearGradient(r.topLeft(), r.bottomLeft())
-        g.setColorAt(0, QColor("#1b1d1f")); g.setColorAt(1, QColor("#2c2f33"))
-        p.setPen(QPen(QColor("#0b0c0d"), 2)); p.setBrush(g)
-        p.drawRoundedRect(r, 8, 8)
-        glass = r.adjusted(10, 8, -10, -8)
+        g.setColorAt(0, QColor("#16181a")); g.setColorAt(1, QColor("#25282c"))
+        p.setPen(QPen(QColor("#0a0b0c"), 1.5)); p.setBrush(g)
+        p.drawRoundedRect(r, 7, 7)
+        glass = r.adjusted(8, 7, -8, -7)
         gg = QLinearGradient(glass.topLeft(), glass.bottomLeft())
-        gg.setColorAt(0, QColor("#06110f")); gg.setColorAt(1, QColor("#0b1a17"))
+        gg.setColorAt(0, QColor("#050d0c")); gg.setColorAt(1, QColor("#08130f"))
         p.setPen(Qt.NoPen); p.setBrush(gg)
         p.drawRoundedRect(glass, 4, 4)
+        # 玻璃反光
+        sheen = QLinearGradient(glass.topLeft(), QPointF(glass.left(), glass.top() + glass.height() * 0.45))
+        sheen.setColorAt(0, QColor(255, 255, 255, 14)); sheen.setColorAt(1, QColor(255, 255, 255, 0))
+        p.setBrush(sheen)
+        p.drawRoundedRect(QRectF(glass.left(), glass.top(), glass.width(), glass.height() * 0.45), 4, 4)
 
         h = glass.height()
-        main_px = int(h * 0.50)
-        unit_px = int(h * 0.27)
-        ann_px = max(9, int(h * 0.10))
-        f_main = QFont(self.family); f_main.setPixelSize(main_px)
-        f_unit = QFont(self.family); f_unit.setPixelSize(unit_px)
-        base = glass.top() + h * 0.66
+        f_main = QFont(self.family); f_main.setPixelSize(int(h * 0.50))
+        f_unit = ui_font(int(h * 0.25), bold=True)
+        base = glass.top() + h * 0.64
 
-        unit_w = QFontMetricsF(f_unit).horizontalAdvance("~~~~") + 10
-        unit_right = glass.right() - 14
-        main_right = unit_right - unit_w - 6
+        unit_box_w = QFontMetricsF(f_unit).horizontalAdvance("mVDC") + 18
+        unit_left = glass.right() - unit_box_w - 10
+        self._draw_digits(p, self._main if self._powered else "", f_main, unit_left - 8, base)
 
-        main = self._pad(self._dseg(self._main), self.N_POS) if self._powered else "!" * self.N_POS
-        unit = self._dseg(self._unit).ljust(4, "!")[:6] if self._powered else "!!!!"
-        self._draw_seg_text(p, main, f_main, main_right, base, self._powered)
-        self._draw_seg_text(p, unit, f_unit, unit_right, base, self._powered)
+        if self._powered and self._unit:
+            path = QPainterPath()
+            path.addText(QPointF(unit_left, base), f_unit, self._unit)
+            self._glow_path(p, path, 2.5)
 
-        # 左上角的檢視標籤（MAX / MIN / AVG …）
         if self._powered and self._tag:
-            ft = QFont("Helvetica"); ft.setPixelSize(ann_px + 2); ft.setBold(True)
-            p.setFont(ft); p.setPen(VFD_ON)
-            p.drawText(QPointF(glass.left() + 12, glass.top() + ann_px + 6), self._tag)
+            ft = ui_font(int(h * 0.13), bold=True)
+            path = QPainterPath()
+            path.addText(QPointF(glass.left() + 14, glass.top() + h * 0.24), ft, self._tag)
+            self._glow_path(p, path, 2)
 
         # 狀態指示燈
-        fa = QFont("Helvetica"); fa.setPixelSize(ann_px); fa.setBold(True)
+        fa = ui_font(max(9, int(h * 0.095)), bold=True)
         p.setFont(fa)
         fm = QFontMetricsF(fa)
-        y = glass.bottom() - 8
+        y = glass.bottom() - h * 0.09
         total = sum(fm.horizontalAdvance(a) for a in ANNUNCIATORS)
-        gap = (glass.width() - 24 - total) / (len(ANNUNCIATORS) - 1)
-        x = glass.left() + 12
+        gap = (glass.width() - 28 - total) / (len(ANNUNCIATORS) - 1)
+        x = glass.left() + 14
         for a in ANNUNCIATORS:
             on = self._powered and ((a == "*" and self._star) or (a != "*" and a in self._ann))
-            p.setPen(VFD_ON if on else VFD_GHOST)
+            p.setPen(VFD_ON if on else VFD_ANN_OFF)
             p.drawText(QPointF(x, y), a)
             x += fm.horizontalAdvance(a) + gap
         p.end()
 
 
+# ============================================================== 按鍵
 class PanelKey(QAbstractButton):
     """34401A 風格的橡膠按鍵。"""
 
@@ -189,38 +193,103 @@ class PanelKey(QAbstractButton):
         self.setText(text)
         self.blue = blue
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedSize(62, 34)
+        self.setFixedSize(70, 34)
+        self.setFocusPolicy(Qt.NoFocus)
 
     def paintEvent(self, ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect()).adjusted(2, 2, -2, -3)
         down = self.isDown()
+        r = QRectF(self.rect()).adjusted(2, 1, -2, -4)
         if self.blue:
-            top, bot, txt = QColor("#4f86c6"), QColor("#2f5f9a"), QColor("white")
+            top, bot, txt = QColor("#4a86c8"), QColor("#2a5c97"), QColor("white")
         else:
-            top, bot, txt = QColor("#f1f0ec"), QColor("#c9c8c2"), QColor("#26282a")
-        if down:
-            top, bot = bot.darker(110), top.darker(115)
-        # 陰影
-        p.setPen(Qt.NoPen); p.setBrush(QColor(0, 0, 0, 70))
-        p.drawRoundedRect(r.translated(0, 2), 5, 5)
+            top, bot, txt = QColor("#fbfaf7"), QColor("#d3d1ca"), INK
+        if self.underMouse() and not down:
+            top, bot = top.lighter(104), bot.lighter(104)
+        dy = 2 if down else 0
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 40 if down else 75))
+        p.drawRoundedRect(r.translated(0, 3), 6, 6)
         g = QLinearGradient(r.topLeft(), r.bottomLeft())
-        g.setColorAt(0, top); g.setColorAt(1, bot)
-        p.setPen(QPen(QColor(0, 0, 0, 90), 1)); p.setBrush(g)
-        p.drawRoundedRect(r.translated(0, 1 if down else 0), 5, 5)
-        f = QFont("Helvetica"); f.setPixelSize(12); f.setBold(True)
-        p.setFont(f); p.setPen(txt)
-        p.drawText(r.translated(0, 1 if down else 0), Qt.AlignCenter, self.text())
+        g.setColorAt(0, bot if down else top); g.setColorAt(1, top if down else bot)
+        p.setPen(QPen(QColor(0, 0, 0, 70), 1)); p.setBrush(g)
+        p.drawRoundedRect(r.translated(0, dy), 6, 6)
+        p.setFont(ui_font(12, bold=True)); p.setPen(txt)
+        p.drawText(r.translated(0, dy), Qt.AlignCenter, self.text())
+        p.end()
+
+    def enterEvent(self, e):
+        self.update(); super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self.update(); super().leaveEvent(e)
+
+
+class KeyGroup(QWidget):
+    """一組按鍵，下方畫分組線並在中間嵌入群組名稱（如實機面板）。"""
+
+    def __init__(self, title: str, cells: list[QWidget], parent=None):
+        super().__init__(parent)
+        self.title = title
+        h = QHBoxLayout()
+        h.setSpacing(8)
+        h.setContentsMargins(0, 0, 0, 0)
+        for c in cells:
+            h.addWidget(c)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(4, 0, 4, 0)
+        v.setSpacing(0)
+        v.addLayout(h)
+        v.addSpacing(16)
+
+    def paintEvent(self, ev):
+        if not self.title:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        f = ui_font(9, bold=True)
+        f.setLetterSpacing(QFont.AbsoluteSpacing, 1.2)
+        p.setFont(f)
+        fm = QFontMetricsF(f)
+        tw = fm.horizontalAdvance(self.title)
+        w = self.width()
+        y = self.height() - 8
+        p.setPen(QPen(QColor("#8c8a83"), 1))
+        x0, x1 = 6, w - 6
+        mid = w / 2
+        p.drawLine(QPointF(x0, y - 5), QPointF(x0, y))
+        p.drawLine(QPointF(x1, y - 5), QPointF(x1, y))
+        p.drawLine(QPointF(x0, y), QPointF(mid - tw / 2 - 6, y))
+        p.drawLine(QPointF(mid + tw / 2 + 6, y), QPointF(x1, y))
+        p.setPen(QColor("#5d5b56"))
+        p.drawText(QRectF(mid - tw / 2 - 2, y - 7, tw + 4, 14), Qt.AlignCenter, self.title)
         p.end()
 
 
+def key_cell(code: str, text: str, stext: str, on_click, tooltip: str) -> tuple[QWidget, PanelKey]:
+    w = QWidget()
+    v = QVBoxLayout(w)
+    v.setContentsMargins(0, 0, 0, 0)
+    v.setSpacing(2)
+    sl = QLabel(stext)
+    sl.setAlignment(Qt.AlignCenter)
+    sl.setStyleSheet(f"color:{SHIFT_BLUE.name()}; font-size:10px; font-weight:700;")
+    b = PanelKey(text, blue=(code == "SHIFT"))
+    b.setToolTip(tooltip)
+    b.clicked.connect(on_click)
+    v.addWidget(sl)
+    v.addWidget(b)
+    return w, b
+
+
+# ============================================================== 端子
 class TerminalBlock(QWidget):
-    """右側的輸入端子（純視覺）。"""
+    """右側的輸入端子（純視覺，依量測功能標示使用中的端子）。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(190, 200)
+        self.setFixedSize(176, 214)
         self.active: set[str] = {"HI", "LO"}
 
     def set_active(self, names: set[str]):
@@ -229,66 +298,140 @@ class TerminalBlock(QWidget):
 
     def _jack(self, p: QPainter, c: QPointF, color: QColor, name: str):
         on = name in self.active
-        rg = QRadialGradient(c, 17)
-        rg.setColorAt(0, color.lighter(140)); rg.setColorAt(0.7, color); rg.setColorAt(1, color.darker(160))
-        p.setPen(QPen(QColor("#ffd24d") if on else QColor(0, 0, 0, 120), 3 if on else 1))
-        p.setBrush(rg); p.drawEllipse(c, 16, 16)
-        p.setPen(Qt.NoPen); p.setBrush(QColor("#c9a646")); p.drawEllipse(c, 5, 5)
+        if on:
+            p.setPen(Qt.NoPen); p.setBrush(QColor(255, 196, 0, 70))
+            p.drawEllipse(c, 22, 22)
+        rg = QRadialGradient(c - QPointF(4, 4), 20)
+        rg.setColorAt(0, color.lighter(150)); rg.setColorAt(0.6, color); rg.setColorAt(1, color.darker(170))
+        p.setPen(QPen(QColor(0, 0, 0, 110), 1))
+        p.setBrush(rg); p.drawEllipse(c, 15, 15)
+        p.setBrush(QColor("#1a1a1a")); p.drawEllipse(c, 6, 6)
+        p.setBrush(QColor("#b89a4a")); p.drawEllipse(c, 4, 4)
 
     def paintEvent(self, ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        f = QFont("Helvetica"); f.setPixelSize(10); f.setBold(True)
-        p.setFont(f)
-        red, black = QColor("#b3261e"), QColor("#1d1d1f")
-        cols = [(45, "HI", "Input V Ω ▶|", red), (130, "SHI", "Sense 4W", red)]
-        p.setPen(QColor("#3b3d40"))
-        p.drawText(QRectF(10, 4, 80, 14), Qt.AlignCenter, "Input  V Ω")
-        p.drawText(QRectF(95, 4, 80, 14), Qt.AlignCenter, "Sense  Ω 4W")
-        self._jack(p, QPointF(50, 40), red, "HI")
-        self._jack(p, QPointF(135, 40), red, "SHI")
-        self._jack(p, QPointF(50, 95), black, "LO")
-        self._jack(p, QPointF(135, 95), black, "SLO")
-        self._jack(p, QPointF(50, 155), red, "I")
-        p.setPen(QColor("#3b3d40"))
-        p.drawText(QRectF(0, 62, 100, 14), Qt.AlignCenter, "HI  1000V Max")
-        p.drawText(QRectF(0, 117, 100, 14), Qt.AlignCenter, "LO  500V Pk")
-        p.drawText(QRectF(85, 62, 100, 14), Qt.AlignCenter, "200V Max")
-        p.drawText(QRectF(0, 177, 100, 14), Qt.AlignCenter, "I  3A rms")
-        # Front/Rear 按鈕
-        p.setPen(QPen(QColor(0, 0, 0, 90))); p.setBrush(QColor("#d9d8d2"))
-        p.drawRoundedRect(QRectF(105, 140, 60, 26), 4, 4)
-        p.setPen(QColor("#26282a"))
-        p.drawText(QRectF(105, 140, 60, 26), Qt.AlignCenter, "Front")
-        p.drawText(QRectF(95, 170, 80, 14), Qt.AlignCenter, "Front / Rear")
-        _ = cols
+        # 端子區底板
+        p.setPen(QPen(QColor("#a9a7a0"), 1)); p.setBrush(QColor(0, 0, 0, 14))
+        p.drawRoundedRect(QRectF(2, 2, self.width() - 4, self.height() - 4), 8, 8)
+        red, black = QColor("#b3261e"), QColor("#202022")
+        p.setFont(ui_font(10, bold=True)); p.setPen(INK)
+        p.drawText(QRectF(8, 8, 78, 14), Qt.AlignCenter, "HI")
+        p.drawText(QRectF(90, 8, 78, 14), Qt.AlignCenter, "Sense")
+        cx1, cx2 = 47, 129
+        self._jack(p, QPointF(cx1, 44), red, "HI")
+        self._jack(p, QPointF(cx2, 44), red, "SHI")
+        self._jack(p, QPointF(cx1, 106), black, "LO")
+        self._jack(p, QPointF(cx2, 106), black, "SLO")
+        self._jack(p, QPointF(cx1, 170), red, "I")
+        p.setFont(ui_font(9)); p.setPen(QColor("#4a4844"))
+        p.drawText(QRectF(8, 64, 78, 12), Qt.AlignCenter, "1000V Max")
+        p.drawText(QRectF(90, 64, 78, 12), Qt.AlignCenter, "Ω 4W  200V")
+        p.setFont(ui_font(10, bold=True)); p.setPen(INK)
+        p.drawText(QRectF(8, 124, 78, 14), Qt.AlignCenter, "LO")
+        p.drawText(QRectF(8, 190, 78, 14), Qt.AlignCenter, "I  3A")
+        # Front/Rear
+        p.setPen(QPen(QColor(0, 0, 0, 70))); p.setBrush(QColor("#e7e5df"))
+        p.drawRoundedRect(QRectF(cx2 - 30, 156, 60, 26), 5, 5)
+        p.setFont(ui_font(10, bold=True)); p.setPen(INK)
+        p.drawText(QRectF(cx2 - 30, 156, 60, 26), Qt.AlignCenter, "Front")
+        p.setFont(ui_font(9)); p.setPen(QColor("#4a4844"))
+        p.drawText(QRectF(cx2 - 40, 186, 80, 12), Qt.AlignCenter, "Front / Rear")
         p.end()
 
 
-# 按鍵配置：(主功能代碼, 鍵面文字, Shift 代碼, Shift 文字)
-TOP_ROW = [
+# ============================================================== 連線鍵
+class ConnectButton(QAbstractButton):
+    """取代 Power 開關的連線鍵：顯示狀態燈與狀態文字。"""
+
+    STATES = {
+        "off": ("連線", "#3d4146", "#2a2d31", "#5b6067"),
+        "busy": ("連線中…", "#7a5a12", "#5c430c", "#f0b429"),
+        "on": ("中斷連線", "#155e52", "#0e443b", "#3ff0c8"),
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.state = "off"
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(118, 46)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._blink = False
+        self._t = QTimer(self, interval=350, timeout=self._tick)
+
+    def set_state(self, state: str):
+        self.state = state
+        self.setEnabled(state != "busy")
+        (self._t.start if state == "busy" else self._t.stop)()
+        self.update()
+
+    def _tick(self):
+        self._blink = not self._blink
+        self.update()
+
+    def paintEvent(self, ev):
+        text, top, bot, led = self.STATES[self.state]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(2, 1, -2, -4)
+        down = self.isDown()
+        p.setPen(Qt.NoPen); p.setBrush(QColor(0, 0, 0, 80))
+        p.drawRoundedRect(r.translated(0, 3), 8, 8)
+        g = QLinearGradient(r.topLeft(), r.bottomLeft())
+        g.setColorAt(0, QColor(top).lighter(115 if self.underMouse() else 100)); g.setColorAt(1, QColor(bot))
+        p.setPen(QPen(QColor(0, 0, 0, 120), 1)); p.setBrush(g)
+        rr = r.translated(0, 2 if down else 0)
+        p.drawRoundedRect(rr, 8, 8)
+        # 狀態燈
+        c = QPointF(rr.left() + 18, rr.center().y())
+        lit = self.state == "on" or (self.state == "busy" and self._blink)
+        if lit:
+            p.setBrush(QColor(QColor(led).red(), QColor(led).green(), QColor(led).blue(), 70))
+            p.drawEllipse(c, 9, 9)
+        p.setPen(QPen(QColor(0, 0, 0, 160), 1))
+        p.setBrush(QColor(led) if lit else QColor("#22262a"))
+        p.drawEllipse(c, 5, 5)
+        p.setFont(ui_font(13, bold=True)); p.setPen(QColor("#f2f4f5"))
+        p.drawText(rr.adjusted(30, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
+        p.end()
+
+    def enterEvent(self, e):
+        self.update(); super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self.update(); super().leaveEvent(e)
+
+
+# ============================================================== 面板
+# 按鍵：(主功能代碼, 鍵面文字, Shift 代碼, Shift 文字)
+FUNCTION_KEYS = [
     ("DCV", "DC V", "DCI", "DC I"),
     ("ACV", "AC V", "ACI", "AC I"),
     ("OHM2", "Ω 2W", "OHM4", "Ω 4W"),
     ("FREQ", "Freq", "PER", "Period"),
     ("CONT", "Cont )))", "DIOD", "▶|"),
+]
+MATH_KEYS = [
     ("NULL", "Null", "DB", "dB"),
     ("MINMAX", "Min Max", "DBM", "dBm"),
 ]
-BOTTOM_ROW = [
+MENU_KEYS = [
     ("LEFT", "◀", "MENU", "Menu On/Off"),
     ("RIGHT", "▶", "RECALL", "Recall"),
+]
+RANGE_KEYS = [
     ("DOWN", "▼", "DIG4", "4½"),
     ("UP", "▲", "DIG5", "5½"),
     ("AUTOMAN", "Auto/Man", "DIG6", "6½"),
-    ("SINGLE", "Single", "AUTOHOLD", "Auto/Hold"),
-    ("SHIFT", "Shift", "LOCAL", "Local"),
 ]
+TRIG_KEYS = [("SINGLE", "Single", "AUTOHOLD", "Auto/Hold")]
+SHIFT_KEYS = [("SHIFT", "Shift", "LOCAL", "Local")]
+
 TOOLTIPS = {
     "DCV": "DC 電壓（Shift：DC 電流）", "ACV": "AC 電壓（Shift：AC 電流）",
     "OHM2": "2 線電阻（Shift：4 線電阻）", "FREQ": "頻率（Shift：週期）",
     "CONT": "通斷測試（Shift：二極體）", "NULL": "Null 歸零（Shift：dB）",
-    "MINMAX": "Min/Max 統計（Shift：dBm）", "LEFT": "切換顯示內容（Shift：開關參數選單）",
+    "MINMAX": "Min/Max 統計（Shift：dBm）", "LEFT": "切換顯示內容（Shift：開關參數面板）",
     "RIGHT": "切換顯示內容（Shift：讀取儀器錯誤佇列）", "DOWN": "量程下降（Shift：4½ 位）",
     "UP": "量程上升（Shift：5½ 位）", "AUTOMAN": "自動／手動量程（Shift：6½ 位）",
     "SINGLE": "單次觸發（Shift：連續擷取／暫停）", "SHIFT": "第二功能（再按一次 Shift：Local）",
@@ -296,10 +439,10 @@ TOOLTIPS = {
 
 
 class FrontPanel(QWidget):
-    """整個前面板。key 訊號送出已解析 Shift 的按鍵代碼。"""
+    """整個前面板。key 訊號送出已解析 Shift 的按鍵代碼；connect_clicked 由連線鍵發出。"""
 
     key = Signal(str)
-    power = Signal()
+    connect_clicked = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -308,75 +451,81 @@ class FrontPanel(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setStyleSheet("""
             QWidget { background: transparent; }
-            #FrontPanel { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #dedcd5, stop:1 #c4c2bb);
-                          border: 2px solid #9a9892; border-radius: 10px; }
-            QLabel { color: #3b3d40; background: transparent; }
-            QLabel[shiftlbl="true"] { color: #2f5f9a; font-weight: bold; font-size: 10px; }
-            QLabel[grouplbl="true"] { color: #55585c; font-size: 9px; font-weight: bold; letter-spacing: 1px; }
+            #FrontPanel { background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
+                              stop:0 #e2e0d9, stop:0.5 #d6d4cd, stop:1 #c8c6bf);
+                          border: 1px solid #8f8d86; border-radius: 12px; }
+            QLabel { background: transparent; }
         """)
 
         self.vfd = VfdDisplay()
-
-        brand = QLabel("<b>34401A</b>&nbsp;&nbsp;MULTIMETER&nbsp;&nbsp;<span style='color:#666'>6½ DIGIT · Remote Panel</span>")
-        brand.setStyleSheet("font-size: 12px;")
-
-        self.bt_power = PanelKey("Power")
-        self.bt_power.setFixedSize(64, 40)
-        self.bt_power.setToolTip("連線／中斷連線")
-        self.bt_power.clicked.connect(self.power.emit)
-        self.led = QLabel()
-        self.set_power_led(False)
-
-        keys = QGridLayout()
-        keys.setHorizontalSpacing(6)
-        keys.setVerticalSpacing(0)
         self.buttons: dict[str, PanelKey] = {}
-        for row_i, row in enumerate((TOP_ROW, BOTTOM_ROW)):
-            for col, (code, text, scode, stext) in enumerate(row):
-                sl = QLabel(stext)
-                sl.setProperty("shiftlbl", True)
-                sl.setAlignment(Qt.AlignCenter)
-                b = PanelKey(text, blue=(code == "SHIFT"))
-                b.setToolTip(TOOLTIPS.get(code, ""))
-                b.clicked.connect(lambda _=False, c=code, s=scode: self._pressed(c, s))
+
+        def group(title, keys):
+            cells = []
+            for code, text, scode, stext in keys:
+                cell, b = key_cell(code, text, stext,
+                                   lambda _=False, c=code, s=scode: self._pressed(c, s),
+                                   TOOLTIPS.get(code, ""))
                 self.buttons[code] = b
-                keys.addWidget(sl, row_i * 3, col)
-                keys.addWidget(b, row_i * 3 + 1, col)
-            groups = (["FUNCTION", "", "", "", "", "MATH", ""] if row_i == 0
-                      else ["MENU", "", "RANGE / DIGITS", "", "", "TRIG", ""])
-            for col, gname in enumerate(groups):
-                if gname:
-                    gl = QLabel(gname); gl.setProperty("grouplbl", True)
-                    span = {"FUNCTION": 5, "MATH": 2, "MENU": 2, "RANGE / DIGITS": 3, "TRIG": 1}[gname]
-                    keys.addWidget(gl, row_i * 3 + 2, col, 1, span, Qt.AlignCenter)
+                cells.append(cell)
+            return KeyGroup(title, cells)
 
-        center = QVBoxLayout()
-        center.addWidget(brand)
+        row1 = QHBoxLayout(); row1.setSpacing(14)
+        row1.addWidget(group("FUNCTION", FUNCTION_KEYS))
+        row1.addWidget(group("MATH", MATH_KEYS))
+        row1.addStretch(1)
+        row2 = QHBoxLayout(); row2.setSpacing(14)
+        row2.addWidget(group("MENU", MENU_KEYS))
+        row2.addWidget(group("RANGE / DIGITS", RANGE_KEYS))
+        row2.addWidget(group("TRIG", TRIG_KEYS))
+        row2.addWidget(group("", SHIFT_KEYS))
+        row2.addStretch(1)
+
+        brand = QLabel("<span style='font-size:15px; font-weight:800; color:#2b2d30;'>34401A</span>"
+                       "<span style='font-size:11px; color:#5d5b56;'>&nbsp;&nbsp;6½ DIGIT MULTIMETER</span>")
+        sub = QLabel("CareLite GPIB Remote Panel")
+        sub.setStyleSheet("font-size:10px; color:#77756f;")
+        head = QHBoxLayout(); head.addWidget(brand); head.addStretch(1); head.addWidget(sub)
+
+        center = QVBoxLayout(); center.setSpacing(8)
+        center.addLayout(head)
         center.addWidget(self.vfd)
-        center.addSpacing(4)
-        center.addLayout(keys)
+        center.addSpacing(2)
+        center.addLayout(row1)
+        center.addLayout(row2)
 
-        left = QVBoxLayout()
+        # 左下：連線鍵（取代 Power 開關）
+        self.bt_connect = ConnectButton()
+        self.bt_connect.setToolTip("連線／中斷連線 34401A")
+        self.bt_connect.clicked.connect(self.connect_clicked.emit)
+        self.lb_status = QLabel("未連線")
+        self.lb_status.setAlignment(Qt.AlignCenter)
+        self.lb_status.setWordWrap(True)
+        self.lb_status.setFixedWidth(118)
+        self.lb_status.setStyleSheet("font-size:10px; color:#55534e;")
+        left = QVBoxLayout(); left.setSpacing(6)
         left.addStretch(1)
-        left.addWidget(self.led, 0, Qt.AlignHCenter)
-        left.addWidget(self.bt_power, 0, Qt.AlignHCenter)
-        pl = QLabel("Power"); pl.setAlignment(Qt.AlignCenter)
-        left.addWidget(pl)
+        left.addWidget(self.bt_connect, 0, Qt.AlignHCenter)
+        left.addWidget(self.lb_status, 0, Qt.AlignHCenter)
+        left.addSpacing(18)
 
         self.terminals = TerminalBlock()
+        right = QVBoxLayout()
+        right.addStretch(1)
+        right.addWidget(self.terminals)
+        right.addSpacing(6)
 
         h = QHBoxLayout(self)
-        h.setContentsMargins(16, 10, 16, 10)
+        h.setContentsMargins(18, 12, 18, 10)
+        h.setSpacing(18)
         h.addLayout(left)
-        h.addSpacing(10)
         h.addLayout(center, 1)
-        h.addSpacing(10)
-        h.addWidget(self.terminals, 0, Qt.AlignVCenter)
+        h.addLayout(right)
 
-    def set_power_led(self, on: bool):
-        c = "#38e07b" if on else "#3a3f3b"
-        self.led.setFixedSize(12, 12)
-        self.led.setStyleSheet(f"background:{c}; border-radius:6px; border:1px solid #222;")
+    def set_connection(self, state: str, text: str):
+        """state：off / busy / on。"""
+        self.bt_connect.set_state(state)
+        self.lb_status.setText(text)
 
     def _pressed(self, code: str, scode: str):
         if code == "SHIFT" and not self.shift:

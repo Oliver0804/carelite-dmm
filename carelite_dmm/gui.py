@@ -213,7 +213,7 @@ class DeviceWorker:
 
 
 # --------------------------------------------------------------------------- VFD 格式化
-VFD_PREFIX = {"µ": "u"}
+VFD_PREFIX: dict[str, str] = {}
 
 
 def guess_range(f, v: float) -> float | None:
@@ -281,9 +281,10 @@ class StatTile(QFrame):
         v = QVBoxLayout(self)
         v.setContentsMargins(10, 6, 10, 6)
         v.setSpacing(0)
-        t = QLabel(title); t.setStyleSheet("color:#8b949e; font-size:11px; background:transparent;")
-        self.val = QLabel("-")
-        self.val.setStyleSheet("color:#e6edf3; font-size:15px; font-weight:600; background:transparent;")
+        t = QLabel(title); t.setStyleSheet("color:#7d8590; font-size:11px; background:transparent;")
+        self.val = QLabel("—")
+        self.val.setStyleSheet("color:#e4e7eb; font-size:15px; font-weight:600; background:transparent;"
+                               "font-family: Menlo, Consolas, monospace;")
         self.val.setTextInteractionFlags(Qt.TextSelectableByMouse)
         v.addWidget(t); v.addWidget(self.val)
 
@@ -358,11 +359,11 @@ class MainWindow(QMainWindow):
         for i, tile in enumerate(self.tiles.values()):
             tiles.addWidget(tile, 0, i)
 
-        pg.setConfigOptions(antialias=True, background="#0d1117", foreground="#9aa3ad")
+        pg.setConfigOptions(antialias=True, background="#111418", foreground="#8a929c")
         self.plot = pg.PlotWidget()
         self.plot.showGrid(x=True, y=True, alpha=0.18)
         self.plot.setLabel("bottom", "時間", units="s")
-        self.plot.addLegend(offset=(10, 10))
+        self.plot.addLegend(offset=(-12, 12), brush=pg.mkBrush(13, 17, 23, 200), labelTextSize="9pt")
         self.curve_raw = self.plot.plot(pen=pg.mkPen((150, 160, 170, 110), width=1), name="原始")
         self.curve = self.plot.plot(pen=pg.mkPen("#3fd4c0", width=2), name="顯示值")
         self.scatter_out = pg.ScatterPlotItem(size=7, brush=pg.mkBrush("#ff6b6b"), pen=None, name="離群值")
@@ -405,7 +406,7 @@ class MainWindow(QMainWindow):
         rv.addLayout(tiles)
         split = QSplitter(Qt.Vertical)
         split.addWidget(self.chart_tabs); split.addWidget(w_log)
-        split.setSizes([460, 160])
+        split.setSizes([520, 120])
         rv.addWidget(split, 1)
 
         lower = QSplitter(Qt.Horizontal)
@@ -444,7 +445,7 @@ class MainWindow(QMainWindow):
         f.addRow(_form_label("儀器"), self.lb_idn)
         f.addRow(_note("位址必須與 34401A 面板 Shift → I/O Menu → HP-IB ADDR 一致；"
                        "對不存在的位址下指令會讓 CareLite 卡死，需拔插 USB。\n"
-                       "面板左側的 Power 鍵也可以連線／中斷。"))
+                       "面板左下角的連線鍵也可以連線／中斷。"))
         return self._scroll(w)
 
     def _tab_measure(self):
@@ -606,7 +607,7 @@ class MainWindow(QMainWindow):
         b.message.connect(self._vfd_message)
 
         self.panel.key.connect(self._on_key)
-        self.panel.power.connect(self._toggle_connect)
+        self.panel.connect_clicked.connect(self._toggle_connect)
 
         self.bt_refresh.clicked.connect(self._refresh_ports)
         self.cb_adapter.currentIndexChanged.connect(self._on_adapter_changed)
@@ -653,6 +654,7 @@ class MainWindow(QMainWindow):
         if not self.connected:
             self.bt_connect.setEnabled(True)
             self.bt_connect.setText("連線")
+            self.panel.set_connection("off", "連線失敗")
             self.panel.vfd.set_powered(False)
         else:
             self.panel.vfd.set_ann("ERROR", True)
@@ -688,7 +690,12 @@ class MainWindow(QMainWindow):
         self._on_adapter_changed()
         for wdg in (self.bt_single, self.bt_start, self.bt_send, self.ed_cmd, self.bt_reset):
             wdg.setEnabled(on)
-        self.panel.set_power_led(on)
+        if on:
+            kind = {"carelite": "CareLite", "prologix": "Prologix", "sim": "模擬器"}.get(
+                self.cb_adapter.currentData(), "")
+            self.panel.set_connection("on", f"GPIB {self.sp_addr.value()} · {kind}")
+        else:
+            self.panel.set_connection("off", "未連線")
         if not on:
             self.lb_idn.setText("未連線")
             self.panel.vfd.set_powered(False)
@@ -711,6 +718,7 @@ class MainWindow(QMainWindow):
         s.setValue("adapter", kind); s.setValue("port", port or ""); s.setValue("addr", self.sp_addr.value())
         self.bt_connect.setEnabled(False)
         self.bt_connect.setText("連線中…")
+        self.panel.set_connection("busy", f"GPIB {self.sp_addr.value()}…")
         self.panel.vfd.set_powered(True)
         self.panel.vfd.set_message("CONNECT")
         self.worker.submit(self.worker.connect, kind, port, self.sp_addr.value(), self.ck_online.isChecked())
@@ -971,7 +979,7 @@ class MainWindow(QMainWindow):
             self._schedule_apply()
             if new:
                 m, p = si_split(new)
-                self._vfd_message(f"{m:g}{VFD_PREFIX.get(p, p)}{f.vfd_unit} RNG")
+                self._vfd_message(f"{m:g}{p.replace('µ', 'u')} RNG")
             else:
                 self._vfd_message("AUTO RANGE")
             return
@@ -1100,7 +1108,11 @@ class MainWindow(QMainWindow):
         fmt = (lambda x: f"{x:+.4f} {u}") if log_unit else (lambda x: si_format(x, u, 6))
         T["平均"].set(fmt(st.mean))
         T["標準差"].set(f"{st.std:.4f} {u}" if log_unit else si_format(st.std, u, 3))
-        T["穩定度"].set(f"{st.ppm:.2f} ppm" if st.ppm is not None and not log_unit else "-")
+        ppm = st.ppm
+        if ppm is None or log_unit or ppm > 1e5:
+            T["穩定度"].set("—")
+        else:
+            T["穩定度"].set(f"{ppm:.3g} ppm" if ppm < 1000 else f"{ppm / 1e4:.2f} %")
         T["最小"].set(fmt(st.min))
         T["最大"].set(fmt(st.max))
         T["峰峰值"].set(f"{st.max - st.min:.4f} {u}" if log_unit else si_format(st.max - st.min, u, 3))
@@ -1222,26 +1234,37 @@ class MainWindow(QMainWindow):
 
 # --------------------------------------------------------------------------- 主題
 DARK_QSS = """
-QMainWindow, QWidget { background: #0d1117; color: #e6edf3; font-size: 13px; }
-QGroupBox { border: 1px solid #30363d; border-radius: 6px; margin-top: 14px; padding-top: 6px; }
-QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #8b949e; }
-QTabWidget::pane { border: 1px solid #30363d; border-radius: 6px; top: -1px; }
-QTabBar::tab { background: #161b22; color: #8b949e; padding: 6px 12px; border: 1px solid #30363d;
-               border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 2px; }
-QTabBar::tab:selected { background: #0d1117; color: #e6edf3; }
-QPushButton { background: #21262d; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; }
-QPushButton:hover { background: #30363d; }
-QPushButton:disabled { color: #6e7681; }
-QPushButton#Primary { background: #238636; border-color: #2ea043; color: white; font-weight: 600; }
-QPushButton#Primary:hover { background: #2ea043; }
-QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit { background: #161b22; border: 1px solid #30363d;
-               border-radius: 5px; padding: 4px 6px; }
-QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled { color: #6e7681; }
-QPlainTextEdit { background: #010409; border: 1px solid #30363d; border-radius: 6px;
-                 font-family: Menlo, Consolas, monospace; font-size: 12px; }
-#StatTile { background: #161b22; border: 1px solid #30363d; border-radius: 6px; }
-QScrollArea { border: none; }
-QSplitter::handle { background: #161b22; }
+QMainWindow, QWidget { background: #15181c; color: #e4e7eb; font-size: 13px; }
+QGroupBox { border: 1px solid #2b3036; border-radius: 8px; margin-top: 16px; padding: 8px 6px 6px 6px; }
+QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 4px; color: #8a929c; font-weight: 600; }
+QTabWidget::pane { border: 1px solid #2b3036; border-radius: 8px; top: -1px; background: #181c20; }
+QTabBar::tab { background: transparent; color: #8a929c; padding: 7px 14px; border: none;
+               border-bottom: 2px solid transparent; margin-right: 2px; }
+QTabBar::tab:selected { color: #e4e7eb; border-bottom: 2px solid #3fd4c0; }
+QTabBar::tab:hover { color: #cfd5db; }
+QPushButton { background: #23282e; border: 1px solid #333a42; border-radius: 7px; padding: 7px 12px; }
+QPushButton:hover { background: #2c323a; border-color: #3fd4c0; }
+QPushButton:pressed { background: #1d2126; }
+QPushButton:disabled { color: #5d646c; border-color: #2b3036; }
+QPushButton#Primary { background: #1b8f7f; border-color: #23a893; color: #ffffff; font-weight: 600; }
+QPushButton#Primary:hover { background: #22a591; }
+QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit { background: #1d2126; border: 1px solid #333a42;
+               border-radius: 6px; padding: 5px 8px; selection-background-color: #1b8f7f; }
+QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus { border-color: #3fd4c0; }
+QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled { color: #5d646c; background: #191c20; }
+QComboBox QAbstractItemView { background: #1d2126; border: 1px solid #333a42; selection-background-color: #1b8f7f; }
+QCheckBox { spacing: 8px; }
+QCheckBox::indicator { width: 16px; height: 16px; border-radius: 4px; border: 1px solid #47505a; background: #1d2126; }
+QCheckBox::indicator:checked { background: #1b8f7f; border-color: #3fd4c0; }
+QPlainTextEdit { background: #0f1215; border: 1px solid #2b3036; border-radius: 8px; color: #9fb3c0;
+                 font-family: Menlo, Consolas, monospace; font-size: 11px; }
+#StatTile { background: #1b1f24; border: 1px solid #2b3036; border-radius: 8px; }
+QScrollArea { border: none; background: transparent; }
+QScrollBar:vertical { background: transparent; width: 10px; }
+QScrollBar::handle:vertical { background: #333a42; border-radius: 5px; min-height: 24px; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+QSplitter::handle { background: transparent; }
+QToolTip { background: #23282e; color: #e4e7eb; border: 1px solid #3fd4c0; padding: 4px; }
 """
 
 
@@ -1250,10 +1273,12 @@ def main():
     app.setApplicationName("CareLite DMM")
     app.setStyle("Fusion")
     pal = app.palette()
-    pal.setColor(QPalette.Window, QColor("#0d1117"))
-    pal.setColor(QPalette.WindowText, QColor("#e6edf3"))
+    pal.setColor(QPalette.Window, QColor("#15181c"))
+    pal.setColor(QPalette.WindowText, QColor("#e4e7eb"))
     app.setPalette(pal)
-    app.setStyleSheet(DARK_QSS)
+    from pathlib import Path
+    check = (Path(__file__).parent / "icons" / "check.svg").as_posix()
+    app.setStyleSheet(DARK_QSS + f"QCheckBox::indicator:checked {{ image: url({check}); }}")
     w = MainWindow()
     w.show()
     w.raise_()

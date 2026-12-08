@@ -13,7 +13,7 @@ def test_vfd_format_fixed_range_digits():
     s = MeasSettings(func="DCV", rng=1000, nplc=0.02)       # 1000 V 量程、4½ 位
     assert vfd_format(230.4, s) == ("+0230.4", "VDC")
     s = MeasSettings(func="OHM2", rng=1e3, nplc=10)
-    assert vfd_format(1000.12, s) == ("+1.000120", "kOHM")
+    assert vfd_format(1000.12, s) == ("+1.000120", "kΩ")
 
 
 def test_vfd_format_autorange_and_overload():
