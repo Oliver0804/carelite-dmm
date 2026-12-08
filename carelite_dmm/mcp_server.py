@@ -9,12 +9,14 @@
 from __future__ import annotations
 
 import atexit
+import functools
 import math
 import threading
 import time
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from .instrument import CONF_TAG, FUNC_BY_KEY, OVERLOAD, Agilent34401A, MeasSettings
@@ -100,14 +102,31 @@ def _ok_err(e: str) -> bool:
     return not e or e.startswith("+0")
 
 
+def _expected(fn):
+    """把可預期的錯誤（參數不合法、轉接卡無回應等）轉成 ToolError。
+
+    mcp 2.x 只會把 ToolError 的訊息傳給 AI；其他例外會被當成崩潰，只回傳通用訊息，
+    AI 就無法得知原因並自行修正參數。
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (ValueError, TransportError) as e:
+            raise ToolError(str(e)) from e
+    return wrapper
+
+
 # ---------------------------------------------------------------- 工具
 @mcp.tool()
+@_expected
 def dmm_list_ports() -> list[dict[str, str]]:
     """列出電腦上的串口。CareLite 轉接卡的描述通常是「Care Lite ComPort」，會排在最前面。"""
     return [{"port": dev_, "description": desc} for dev_, desc in list_serial_ports()]
 
 
 @mcp.tool()
+@_expected
 def dmm_connect(
     address: Annotated[int, Field(ge=1, le=30, description="34401A 的 GPIB 位址（面板 I/O MENU → HP-IB ADDR）")] = 15,
     port: Annotated[str | None, Field(description="串口路徑；省略則自動挑選 CareLite")] = None,
@@ -145,6 +164,7 @@ def dmm_connect(
 
 
 @mcp.tool()
+@_expected
 def dmm_disconnect() -> dict[str, Any]:
     """中斷連線：恢復面板顯示、關閉儀器端平均，並把儀器交還面板操作（Local）。"""
     with dev.lock:
@@ -154,6 +174,7 @@ def dmm_disconnect() -> dict[str, Any]:
 
 
 @mcp.tool()
+@_expected
 def dmm_status() -> dict[str, Any]:
     """查詢連線狀態與目前的量測設定。"""
     with dev.lock:
@@ -164,6 +185,7 @@ def dmm_status() -> dict[str, Any]:
 
 
 @mcp.tool()
+@_expected
 def dmm_configure(
     function: Annotated[FunctionName, Field(description=(
         "量測項目：DCV 直流電壓、ACV 交流電壓、OHM2 二線電阻、OHM4 四線電阻、DCI 直流電流、"
@@ -221,6 +243,7 @@ def dmm_configure(
 
 
 @mcp.tool()
+@_expected
 def dmm_read(
     count: Annotated[int, Field(ge=1, le=2000, description="讀幾筆")] = 1,
     interval_s: Annotated[float, Field(ge=0, le=60, description="每筆之間的間隔秒數（0 = 儘快）")] = 0.0,
@@ -271,6 +294,7 @@ def dmm_read(
 
 
 @mcp.tool()
+@_expected
 def dmm_check_errors() -> dict[str, Any]:
     """讀出並清空儀器的錯誤佇列（34401A 面板亮 ERROR 時使用）。"""
     with dev.lock:
@@ -285,6 +309,7 @@ def dmm_check_errors() -> dict[str, Any]:
 
 
 @mcp.tool()
+@_expected
 def dmm_reset() -> dict[str, Any]:
     """把 34401A 重置為出廠量測設定（*RST），並清除錯誤。"""
     with dev.lock:
@@ -295,6 +320,7 @@ def dmm_reset() -> dict[str, Any]:
 
 
 @mcp.tool()
+@_expected
 def dmm_scpi(
     command: Annotated[str, Field(min_length=1, max_length=MAX_LINE, description=(
         "SCPI 指令。以 ? 結尾會讀回應（回應須短於 64 bytes）。不可用 ++ 轉接卡指令；長度上限 60 字元"))],
