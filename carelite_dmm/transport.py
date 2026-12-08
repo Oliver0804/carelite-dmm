@@ -9,8 +9,8 @@ CareLite 韌體需注意（見 OpenhimerLab/CareLite-GPIB FW/Src/parser.c）：
 - ``++ver`` / ``++help`` 被註解掉，不會回應
 - ``++eos`` 只接受 0/1
 - ``++read`` 不吃參數（Prologix 的 ``++read eoi`` 照樣可用，參數被忽略）
-- 對不存在的 GPIB 位址寫入時，韌體可能卡死在握手，需拔插 USB；
-  因此連線時先用 ``++online <addr>`` 確認位址有回應
+- 實測（使用者手上的卡）：``++online``、``++info``、``CARE?`` 不回應且可能讓韌體卡死；
+  對無回應的 GPIB 位址寫入也可能卡死。卡死後連 ``++mode`` 都不回，只能拔插 USB
 """
 
 from __future__ import annotations
@@ -77,7 +77,7 @@ class PrologixLikeTransport(Transport):
     """CareLite 與 Prologix/AR488 共用的實作，差異由 flavor 決定。"""
 
     def __init__(self, port: str, address: int, flavor: str = "carelite",
-                 baud: int = 115200, check_online: bool = True, log=None):
+                 baud: int = 115200, check_online: bool = False, log=None):
         self.port = port
         self.address = address
         self.flavor = flavor  # "carelite" | "prologix"

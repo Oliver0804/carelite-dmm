@@ -215,7 +215,7 @@ class MainWindow(QMainWindow):
         self.bt_refresh = QPushButton("重新整理")
         hp = QHBoxLayout(); hp.addWidget(self.cb_port, 1); hp.addWidget(self.bt_refresh)
         self.sp_addr = QSpinBox(); self.sp_addr.setRange(1, 30); self.sp_addr.setValue(22)
-        self.ck_online = QCheckBox("連線前確認位址有裝置（建議）"); self.ck_online.setChecked(True)
+        self.ck_online = QCheckBox("連線前用 ++online 確認位址（部分韌體不支援，會卡死）"); self.ck_online.setChecked(False)
         self.bt_connect = QPushButton("連線")
         f.addRow("轉接卡", self.cb_adapter)
         f.addRow("串口", hp)

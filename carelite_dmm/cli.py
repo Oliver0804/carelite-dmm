@@ -17,7 +17,7 @@ def main() -> int:
     ap.add_argument("--adapter", choices=["carelite", "prologix"], default="carelite")
     ap.add_argument("--func", default="DCV", choices=list(FUNC_BY_KEY))
     ap.add_argument("-n", type=int, default=5, help="讀取次數")
-    ap.add_argument("--no-online-check", action="store_true")
+    ap.add_argument("--online-check", action="store_true", help="先用 ++online 確認位址（部分韌體會卡死）")
     ap.add_argument("--sim", action="store_true", help="使用模擬器")
     ap.add_argument("--list", action="store_true", help="列出串口")
     a = ap.parse_args()
@@ -36,7 +36,7 @@ def main() -> int:
             return 1
         print(f"串口：{port}  位址：{a.addr}  轉接卡：{a.adapter}")
         t = PrologixLikeTransport(port, a.addr, a.adapter,
-                                  check_online=not a.no_online_check, log=print)
+                                  check_online=a.online_check, log=print)
     try:
         t.open()
         dmm = Agilent34401A(t)
