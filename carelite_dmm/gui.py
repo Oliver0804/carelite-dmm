@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import math
+import os
 import queue
 import sys
 import threading
@@ -300,7 +301,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("CareLite DMM — 34401A Remote Panel")
         self.resize(1360, 920)
-        self.settings = QSettings("bashcat", "carelite-dmm")
+        # 自動測試用 CARELITE_DMM_PROFILE 指定獨立設定檔，避免覆寫使用者的偏好設定
+        self.settings = QSettings("bashcat", os.environ.get("CARELITE_DMM_PROFILE", "carelite-dmm"))
 
         self.bridge = Bridge()
         self.worker = DeviceWorker(self.bridge)
