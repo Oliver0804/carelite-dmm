@@ -1,5 +1,8 @@
 # CareLite DMM
 
+> Cross-platform desktop app + MCP server for the **HP/Agilent 34401A** multimeter over a low-cost **MeterCare / CareLite** USB-GPIB adapter (also Prologix / AR488 compatible). 34401A-style front panel, small-signal settings, filtering, statistics, CSV logging, persistent zero offsets, and AI control via MCP.
+
+
 跨平台（Windows / macOS / Linux）GUI 工具，透過 **MeterCare / CareLite USB-GPIB 轉接卡**（或 Prologix、AR488 相容卡）讀取 **Agilent / HP 34401A** 的量測數據。
 
 ![](docs/screenshot.png)
@@ -46,6 +49,11 @@
 - 內建 34401A 模擬器，沒有接硬體也能操作
 
 ## 安裝與執行
+
+```bash
+git clone https://github.com/Oliver0804/carelite-dmm.git
+cd carelite-dmm
+```
 
 需要 [uv](https://docs.astral.sh/uv/)（會自動下載 Python 3.12）：
 
@@ -95,7 +103,9 @@ PyInstaller 不能跨平台編譯，要在哪個系統用，就在哪個系統�
 註冊到 Claude Code：
 
 ```bash
-claude mcp add carelite-dmm -s user -- uv --directory ~/code/carelite-dmm run carelite-dmm-mcp
+git clone https://github.com/Oliver0804/carelite-dmm.git
+cd carelite-dmm && uv sync
+claude mcp add carelite-dmm -s user -- uv --directory "$(pwd)" run carelite-dmm-mcp
 ```
 
 提供的工具：
@@ -144,3 +154,11 @@ uv run --with pytest pytest -q   # 含 MCP stdio 往返測試（使用模擬器�
 | `++eos` | 只接受 0 或 1，和 Prologix 的 0–3 不同 |
 | `++read` | 會忽略參數 |
 | `++online`、`++info`、`CARE?` | 原始碼裡有，但實測沒有回應，所以 `++online` 檢查預設關閉 |
+
+## 授權與聲明
+
+- 程式碼：MIT License（見 `LICENSE`）
+- VFD 字型 DSEG：SIL Open Font License 1.1
+- 本專案與 Keysight / Agilent / HP 無關。34401A 是其各自擁有者的商標，前面板只是仿照操作方式繪製的介面，方便遠端操作。
+- CareLite 硬體與韌體資訊參考 [OpenhimerLab/CareLite-GPIB](https://github.com/OpenhimerLab/CareLite-GPIB)。
+- 使用本軟體操作儀器的風險由使用者自負；量測電流或高電壓時請注意接線與安全。

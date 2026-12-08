@@ -1,7 +1,10 @@
 [project]
 name = "carelite-dmm"
 version = "0.1.0"
-description = "Cross-platform GUI for reading Agilent/HP 34401A via MeterCare/CareLite (Prologix-like) USB-GPIB adapters"
+description = "Cross-platform GUI and MCP server for the HP/Agilent 34401A via MeterCare/CareLite (Prologix-like) USB-GPIB adapters"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Oliver0804" }]
 requires-python = ">=3.10,<3.14"
 dependencies = [
     "pyserial>=3.5",
@@ -21,3 +24,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["carelite_dmm"]
+
+[project.urls]
+Repository = "https://github.com/Oliver0804/carelite-dmm"
