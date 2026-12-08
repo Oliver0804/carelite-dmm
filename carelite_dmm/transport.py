@@ -91,7 +91,7 @@ class PrologixLikeTransport(Transport):
     def _send(self, line: str) -> None:
         if not self.ser:
             raise TransportError("尚未連線")
-        self.ser.write((line + "\n").encode("ascii", errors="replace"))
+        self.ser.write((line + "\r\n").encode("ascii", errors="replace"))
         self.ser.flush()
 
     def _readline(self, timeout: float) -> str:
@@ -175,6 +175,8 @@ class PrologixLikeTransport(Transport):
         if cmd.startswith("++"):
             raise TransportError("轉接卡指令請用 adapter_command()")
         self._send(cmd)
+        # 實測：多行在同一個 USB 封包送達時，CareLite 偶爾會漏掉其中一行
+        time.sleep(0.03)
 
     def query(self, cmd: str, timeout: float = 3.0) -> str:
         assert self.ser
@@ -273,7 +275,8 @@ class SimTransport(Transport):
         if c.startswith("SYST:ERR"):
             return self.errors.pop(0) if self.errors else '+0,"No error"'
         if c == "CONF?":
-            return f'"{self.func} +1.000000E+01,+3.000000E-06"'
+            tag = self.func[:-3] if self.func.endswith(":DC") else self.func
+            return f'"{tag} +1.000000E+01,+3.000000E-06"'
         return "0"
 
     def adapter_command(self, cmd: str, timeout: float = 1.0) -> str:

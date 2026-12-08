@@ -23,7 +23,7 @@
 uv sync
 uv run carelite-dmm            # GUI
 uv run carelite-dmm-cli --list # 列出串口
-uv run carelite-dmm-cli --addr 22 -n 5   # 命令列連線測試
+uv run carelite-dmm-cli --addr 15 -n 5   # 命令列連線測試（位址依儀器面板）
 uv run carelite-dmm-cli --sim            # 模擬器
 ```
 
@@ -42,18 +42,24 @@ PyInstaller 不能跨平台編譯，要在哪個系統用，就在哪個系統�
 ## 34401A 端設定
 
 1. 按 `Shift` + `I/O Menu`，把 **INTERFACE** 設為 `HP-IB / 488`（不能是 RS-232）
-2. **HP-IB ADDR** 預設是 `22`，GUI 的 GPIB 位址要跟這裡一致
+2. **HP-IB ADDR** 出廠預設是 `22`，但**一定要看面板實際顯示的值**（這台是 `15`），GUI 的 GPIB 位址要跟這裡一致
 3. **LANGUAGE** 設為 `SCPI`
 
 ## CareLite 韌體的特性與注意事項
 
 韌體原始碼：<https://github.com/OpenhimerLab/CareLite-GPIB>（`FW/Src/parser.c`，版本 1.90）
 
+實測環境：CareLite 1.90 + HP 34401A（fw 11-5-2），macOS。10 種量測功能都已在實機上驗證過。
+
 | 項目 | 說明 |
 |---|---|
+| **行尾** | 必須送 `\r\n`。只送 `\n` 時，`++auto` 這類指令不會回應 |
+| **位址設錯會卡死** | 對沒有裝置的 GPIB 位址寫入 SCPI，韌體會卡在握手（沒有逾時機制），之後連 `++mode` 都不回，只能拔插 USB。連不上時，先檢查儀器面板上的實際位址 |
+| `++eoi` | 回應印的是錯的變數（`++eoi 1` 會回 `++eoi 0`），不影響功能 |
+| 連續寫入 | 多行 SCPI 擠在同一個 USB 封包時，偶爾會漏掉一行。所以每行寫入後間隔 30 ms，設定完再用 `CONF?` 回讀確認 |
 | `++ver`、`++help` | 韌體裡被註解掉了，不會回應，所以用 `++mode` 判斷轉接卡是否活著 |
 | `++eos` | 只接受 0 或 1，和 Prologix 的 0–3 不同 |
 | `++read` | 會忽略參數 |
 | `++online [addr]` | 原始碼裡有，但實際燒錄的韌體不一定支援 |
 | `CARE?`、`CARE_TEMP?` | 自訂指令，回傳時間戳或 DS18B20 溫度 |
-| **卡死** | 實測手上這張卡的 `++online`、`++info`、`CARE?` 都不回應，還可能讓韌體卡死；對沒有回應的 GPIB 位址送 SCPI 也可能卡死。卡死後連 `++mode` 都不回，只能拔插 USB。所以 `++online` 檢查預設關閉 |
+| `++online`、`++info`、`CARE?` | 實測沒有回應，所以 `++online` 檢查預設關閉 |

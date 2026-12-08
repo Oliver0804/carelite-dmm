@@ -32,6 +32,11 @@ FUNCTIONS: list[Function] = [
     Function("DIOD", "二極體", "CONF:DIOD", "V", (), None),
 ]
 FUNC_BY_KEY = {f.key: f for f in FUNCTIONS}
+# CONF? 回報的功能名稱
+CONF_TAG = {
+    "DCV": "VOLT", "ACV": "VOLT:AC", "OHM2": "RES", "OHM4": "FRES", "DCI": "CURR",
+    "ACI": "CURR:AC", "FREQ": "FREQ", "PER": "PER", "CONT": "CONT", "DIOD": "DIOD",
+}
 NPLC_CHOICES = (0.02, 0.2, 1, 10, 100)
 
 
@@ -79,7 +84,23 @@ class Agilent34401A:
     def remote(self) -> None:
         self.t.write("SYST:REM")
 
-    def configure(self, func_key: str, rng: float | None = None, nplc: float | None = None) -> None:
+    def configure(self, func_key: str, rng: float | None = None, nplc: float | None = None,
+                  verify: bool = True) -> None:
+        """設定功能／量程／NPLC，並以 CONF? 回讀確認（不符則重送一次）。"""
+        for attempt in range(2):
+            self._send_conf(func_key, rng, nplc)
+            if not verify:
+                return
+            got = self.current_function()
+            if got == CONF_TAG[func_key]:
+                return
+        raise ValueError(f"設定未生效：要求 {func_key}，儀器回報 {got}")
+
+    def current_function(self) -> str:
+        """CONF? 回傳如 "VOLT +1.0E+01,+3.0E-05"，取出功能名稱。"""
+        return self.t.query("CONF?", 3.0).strip().strip('"').split(" ")[0]
+
+    def _send_conf(self, func_key: str, rng: float | None, nplc: float | None) -> None:
         f = FUNC_BY_KEY[func_key]
         if f.ranges:
             self.t.write(f"{f.conf} {('%g' % rng) if rng else 'AUTO'}")
