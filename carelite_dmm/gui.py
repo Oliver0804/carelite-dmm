@@ -32,6 +32,7 @@ from .instrument import (
     Agilent34401A, MeasSettings, format_range, si_format, si_split,
 )
 from .processing import FILTER_MODES, FilterSettings, MathState, RunningStats, SoftFilter, apply_math
+from .zero import ZERO_LABELS, ZERO_LIMITS, ZeroStore
 from .transport import PrologixLikeTransport, SimTransport, Transport, TransportError, list_serial_ports
 
 ADAPTER_READ_LIMIT_S = 9.0  # CareLite ++read_tmo_ms 上限 9999 ms
@@ -48,6 +49,7 @@ class Bridge(QObject):
     acq_state = Signal(bool)
     error = Signal(str)
     message = Signal(str)               # 顯示在 VFD 的短訊息
+    zero_values = Signal(str, object, float)  # (功能, 短路讀值, NPLC)
 
 
 class DeviceWorker:
@@ -179,6 +181,12 @@ class DeviceWorker:
 
     def stop(self):
         self._set_acq(False)
+
+    def capture_zero(self, n: int):
+        self._need()
+        f = self.dmm.func.key
+        vals = [self.dmm.read_block()[0] for _ in range(n)]
+        self.b.zero_values.emit(f, vals, self.dmm.s.nplc)
 
     def read_errors(self):
         self._need()
@@ -315,6 +323,7 @@ class MainWindow(QMainWindow):
         self.fs = FilterSettings()
         self.filter = SoftFilter(self.fs)
         self.math = MathState()
+        self.zeros = ZeroStore()
         self.stats = RunningStats()
         self.view = 0
         self.last_raw = math.nan
@@ -353,12 +362,13 @@ class MainWindow(QMainWindow):
         self.sec_conn = Section("① 連線", self._sec_connection(), expanded=True)
         self.sec_meas = Section("② 量測項目", self._sec_measure(), expanded=True)
         self.sec_prec = Section("③ 精度與速度", self._sec_precision(), expanded=False)
+        self.sec_zero = Section("④ 歸零校正", self._sec_zero(), expanded=False)
         self.sec_trig = Section("進階：觸發與取樣", self._sec_trigger(), expanded=False)
         self.sec_filt = Section("數位濾波（電腦端）", self._sec_filter(), expanded=False)
         self.sec_math = Section("數學運算", self._sec_math(), expanded=False)
         side = QWidget(); sv = QVBoxLayout(side)
         sv.setContentsMargins(0, 0, 6, 0); sv.setSpacing(8)
-        for sec in (self.sec_conn, self.sec_meas, self.sec_prec, self.sec_trig, self.sec_filt, self.sec_math):
+        for sec in (self.sec_conn, self.sec_meas, self.sec_prec, self.sec_zero, self.sec_trig, self.sec_filt, self.sec_math):
             sv.addWidget(sec)
         sv.addStretch(1)
         self.sidebar = self._scroll(side)
@@ -571,6 +581,91 @@ class MainWindow(QMainWindow):
         f.addRow(self.lb_est)
         return w
 
+    def _sec_zero(self):
+        w = QWidget(); f = self._form(w)
+        self.lb_zero_cur = QLabel(""); self.lb_zero_cur.setWordWrap(True)
+        self.ck_zero_auto = QCheckBox("連線後自動套用已儲存的歸零值")
+        self.sp_zero_n = QSpinBox(); self.sp_zero_n.setRange(3, 100); self.sp_zero_n.setValue(10)
+        self.sp_zero_n.setSuffix(" 筆平均")
+        self.bt_zero_capture = QPushButton("表筆已短路 → 擷取歸零")
+        self.bt_zero_capture.setObjectName("Primary")
+        self.bt_zero_clear = QPushButton("清除此項目的歸零值")
+        self.lb_zero_all = hint("")
+        f.addRow(hint("34401A 關機後不會記住歸零值，所以存在電腦上：表筆短路量一次，"
+                      "之後每次連線都會自動扣掉（2 線電阻主要是扣掉表筆本身約 0.2 Ω 的電阻）。"))
+        f.addRow(_form_label("目前項目"), self.lb_zero_cur)
+        f.addRow(_form_label("擷取筆數"), self.sp_zero_n)
+        f.addRow(self.bt_zero_capture)
+        f.addRow(hint("步驟：① 切到要歸零的項目（Ω 2W / Ω 4W / DC V / DC I）② 把表筆夾在一起"
+                      "（4 線要 HI、LO、Sense HI、Sense LO 四條一起短路）③ 按上面的按鈕。"))
+        f.addRow(self.bt_zero_clear)
+        f.addRow(self.ck_zero_auto)
+        f.addRow(_form_label("已儲存"), self.lb_zero_all)
+        return w
+
+    def _update_zero_ui(self):
+        if not hasattr(self, "lb_zero_cur"):
+            return
+        f = self.ms.function
+        z = self.zeros
+        supported = f.key in ZERO_LIMITS
+        e = z.entries.get(f.key)
+        if not supported:
+            cur = f"{f.label} 不需要歸零"
+        elif e:
+            cur = ("扣除 " if z.enabled else "（未套用）") + e.describe(f.unit)
+        else:
+            cur = "尚未擷取"
+        self.lb_zero_cur.setText(cur)
+        self.bt_zero_capture.setEnabled(self.connected and supported)
+        self.bt_zero_clear.setEnabled(bool(e))
+        self.ck_zero_auto.blockSignals(True)
+        self.ck_zero_auto.setChecked(z.enabled)
+        self.ck_zero_auto.blockSignals(False)
+        lines = [f"{ZERO_LABELS[k]}：{v.describe(FUNC_BY_KEY[k].unit)}" for k, v in z.entries.items()]
+        self.lb_zero_all.setText("\n".join(lines) if lines else "（無）")
+        active = [ZERO_LABELS[k] for k in z.entries] if z.enabled else []
+        self.sec_zero.set_summary(("已套用：" + "、".join(active)) if active else ("已停用" if z.entries else ""))
+
+    def _zero_capture(self):
+        f = self.ms.function
+        four = "（4 線：HI、LO、Sense HI、Sense LO 四條一起短路）" if f.key == "OHM4" else ""
+        ok = QMessageBox.question(
+            self, "擷取歸零",
+            f"請確認表筆已經短路{four}。\n\n將以「{f.label}」量 {self.sp_zero_n.value()} 筆，"
+            "取平均作為歸零值並儲存，之後的讀值會自動扣除。")
+        if ok != QMessageBox.Yes:
+            return
+        self._log(f"擷取歸零：{f.label} × {self.sp_zero_n.value()} 筆…")
+        self._vfd_message("ZEROING")
+        self.worker.submit(self.worker.capture_zero, self.sp_zero_n.value())
+
+    def _on_zero_values(self, func: str, vals: list, nplc: float):
+        f = FUNC_BY_KEY[func]
+        try:
+            e = self.zeros.capture(func, list(vals), nplc, self.lb_idn.text())
+        except ValueError as ex:
+            self._log(f"歸零失敗：{ex}")
+            QMessageBox.warning(self, "歸零失敗", str(ex))
+            return
+        self._log(f"歸零已儲存：{f.label} {e.describe(f.unit)} → {self.zeros.path}")
+        self._vfd_message("ZERO SAVED")
+        self.filter.reset(); self.stats.reset()
+        self._update_zero_ui()
+
+    def _zero_clear(self):
+        f = self.ms.function
+        self.zeros.clear(f.key)
+        self._log(f"已清除 {f.label} 的歸零值")
+        self.filter.reset(); self.stats.reset()
+        self._update_zero_ui()
+
+    def _zero_auto(self, on: bool):
+        self.zeros.set_enabled(on)
+        self._log("歸零值：" + ("自動套用" if on else "停用"))
+        self.filter.reset(); self.stats.reset()
+        self._update_zero_ui()
+
     def _sec_trigger(self):
         w = QWidget(); f = self._form(w)
         self.ck_tdel_auto = QCheckBox("自動"); self.ck_tdel_auto.setChecked(True)
@@ -684,6 +779,10 @@ class MainWindow(QMainWindow):
         self.bt_export.clicked.connect(self._export)
         self.bt_record.toggled.connect(self._toggle_record)
         self.bt_help.clicked.connect(lambda: self._show_help())
+        self.bt_zero_capture.clicked.connect(self._zero_capture)
+        self.bt_zero_clear.clicked.connect(self._zero_clear)
+        self.ck_zero_auto.toggled.connect(self._zero_auto)
+        b.zero_values.connect(self._on_zero_values)
         self.bt_send.clicked.connect(self._send_scpi)
         self.ed_cmd.returnPressed.connect(self._send_scpi)
         self.chart_tabs.currentChanged.connect(lambda _: setattr(self, "_dirty", True))
@@ -750,6 +849,7 @@ class MainWindow(QMainWindow):
         else:
             self.panel.vfd.set_powered(True)
         self.sec_conn.set_expanded(not on)
+        self._update_zero_ui()
         self.sec_conn.set_summary(f"已連線 · GPIB {self.sp_addr.value()}" if on else "未連線")
         self._update_annunciators()
         self._update_guide()
@@ -796,6 +896,11 @@ class MainWindow(QMainWindow):
         self._set_connected(True)
         self.lb_idn.setText(idn)
         self._log(f"已連線：{idn}")
+        self.zeros.load()
+        if self.zeros.enabled and self.zeros.entries:
+            self._log("已載入歸零值：" + "；".join(
+                f"{ZERO_LABELS[k]} {e.describe(FUNC_BY_KEY[k].unit)}" for k, e in self.zeros.entries.items()))
+        self._update_zero_ui()
         model = idn.split(",")[1].strip() if "," in idn else "DMM"
         self._vfd_message(model[:10])
         # 跟實機一樣：連線後套用設定並自動開始連續量測（Shift + Single 可暫停）
@@ -885,6 +990,7 @@ class MainWindow(QMainWindow):
             parts.append(f"閘門 {ms.aperture:g}s")
         self.sec_prec.set_summary(" · ".join(parts))
         self.sec_trig.set_summary(f"每點 {ms.samples} 筆" if ms.samples > 1 else "")
+        self._update_zero_ui()
         self._update_estimate()
         self._update_annunciators()
 
@@ -1138,7 +1244,7 @@ class MainWindow(QMainWindow):
             self.t_start = ts
         el = ts - self.t_start
         ovl = abs(v) >= OVERLOAD
-        raw = math.nan if ovl else v
+        raw = math.nan if ovl else v - self.zeros.offset(self.active_ms.func)
         filt, is_out = self.filter.process(raw)
         disp, uo = apply_math(self.math, filt)
         if self.math.mode == "null" and self.math.null_offset is not None:

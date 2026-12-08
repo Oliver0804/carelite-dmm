@@ -75,6 +75,19 @@ PyInstaller 不能跨平台編譯，要在哪個系統用，就在哪個系統�
 2. **HP-IB ADDR** 出廠預設是 `22`，但**一定要看面板實際顯示的值**（這台是 `15`），GUI 的 GPIB 位址要跟這裡一致
 3. **LANGUAGE** 設為 `SCPI`
 
+## 歸零校正（開機自動套用）
+
+34401A 關機後不會記住 Null 值，所以把「表筆短路時的讀值」存到電腦上，每次連線（GUI 或 MCP）都會自動扣除。
+
+- **GUI**：側欄「④ 歸零校正」→ 表筆短路 → 按「表筆已短路 → 擷取歸零」。可以隨時清除或停用。
+- **MCP**：`dmm_zero_capture` / `dmm_zero_status` / `dmm_zero_clear`；`dmm_read` 會自動扣除，並在 `zero_offset` 欄位註明扣了多少。
+- **支援的項目**：Ω 2W（主要用來扣掉表筆電阻，約 0.2 Ω）、Ω 4W、DC V、DC I。
+- **防呆**：讀值太大（例如 2 線超過 5 Ω）代表表筆沒有短路，會拒絕存檔。
+- **儲存位置**：macOS `~/Library/Application Support/carelite-dmm/zero_offsets.json`、Windows `%APPDATA%\carelite-dmm\`、Linux `~/.config/carelite-dmm/`。
+- 換表筆或重新夾線後請重新歸零：接觸電阻會改變，實測 2 線兩次相差約 17 mΩ。
+
+這不是 34401A 的儀器校準。儀器校準需要標準器和校準密碼，本程式不會去動。
+
 ## MCP：讓 AI 助理直接操作儀器
 
 `carelite-dmm-mcp` 是一個 MCP（Model Context Protocol）伺服器，Claude Code 等 AI 助理可以透過它連線、設定與讀取 34401A。
@@ -94,6 +107,7 @@ claude mcp add carelite-dmm -s user -- uv --directory ~/code/carelite-dmm run ca
 | `dmm_configure` | 設定量測項目、量程、NPLC、自動歸零、輸入阻抗、AC 濾波器、閘門時間、每點取樣數、觸發延遲 |
 | `dmm_read` | 讀 N 筆（可設間隔），回傳讀值與統計（平均、標準差、ppm、最小、最大、峰峰值） |
 | `dmm_status` / `dmm_disconnect` | 查詢狀態／中斷連線（恢復面板顯示並交還 Local） |
+| `dmm_zero_capture` / `dmm_zero_status` / `dmm_zero_clear` | 歸零校正：表筆短路擷取／查詢／清除（自動套用到 `dmm_read`） |
 | `dmm_check_errors` / `dmm_reset` | 讀出並清空錯誤佇列／`*RST` |
 | `dmm_scpi` | 進階：直接送 SCPI（限 60 字元、禁止 `++` 轉接卡指令） |
 

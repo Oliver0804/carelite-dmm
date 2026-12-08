@@ -21,6 +21,7 @@ from pydantic import Field
 
 from .instrument import CONF_TAG, FUNC_BY_KEY, OVERLOAD, Agilent34401A, MeasSettings
 from .processing import RunningStats
+from .zero import ZERO_LABELS, ZERO_LIMITS, ZeroStore
 from .transport import MAX_LINE, PrologixLikeTransport, SimTransport, Transport, TransportError, list_serial_ports
 
 INSTRUCTIONS = """\
@@ -31,6 +32,11 @@ INSTRUCTIONS = """\
 2. dmm_configure 設定量測項目與精度（小訊號：nplc=100、autozero="ON"、high_impedance=True）
 3. dmm_read 讀值（可多筆，會回傳統計）
 4. 用完呼叫 dmm_disconnect，讓儀器回到面板操作
+
+歸零校正（零點偏移）：
+- 已儲存的歸零值會自動從 dmm_read 的讀值扣除（回傳的 zero_offset 欄位會註明扣了多少）。
+- 要重新歸零：先請使用者把表筆短路（4 線要 HI/LO 與 Sense 一起短路），確認後再呼叫 dmm_zero_capture。
+- 支援 OHM2、OHM4、DCV、DCI。
 
 安全注意：
 - GPIB 位址必須與儀器相同，填錯會讓轉接卡卡死（需要使用者手動拔插 USB）。
@@ -76,6 +82,7 @@ class Device:
 
 
 dev = Device()
+zeros = ZeroStore()
 atexit.register(dev.close)
 
 
@@ -259,6 +266,8 @@ def dmm_read(
         if est * count > MAX_READ_SECONDS:
             raise ValueError(f"預估需要 {est * count:.0f} 秒，超過單次上限 {MAX_READ_SECONDS:.0f} 秒；"
                              "請減少 count 或分次呼叫。")
+        zeros.load()
+        zoff = zeros.offset(d.func.key)
         st = RunningStats()
         readings: list[dict[str, Any]] = []
         ovl = 0
@@ -272,12 +281,14 @@ def dmm_read(
                 ovl += 1
                 readings.append({"t": el, "value": None})
             else:
+                v -= zoff
                 st.add(v)
                 readings.append({"t": el, "value": v})
         f = d.func
         out: dict[str, Any] = {
             "function": f.key, "unit": f.unit, "count": count, "overload_count": ovl,
             "elapsed_s": round(time.monotonic() - t0, 3),
+            "zero_offset": zoff if zoff else None,
         }
         if st.n:
             ppm = st.ppm
@@ -291,6 +302,56 @@ def dmm_read(
         if ovl == count:
             out["note"] = "全部超量程（OVLD）：可能量程太小，或表筆開路（量電阻/通斷時屬正常）。"
         return out
+
+
+@mcp.tool()
+@_expected
+def dmm_zero_capture(
+    count: Annotated[int, Field(ge=3, le=100, description="取幾筆平均作為歸零值")] = 10,
+) -> dict[str, Any]:
+    """歸零校正：以「表筆短路」時的讀值作為零點並存到電腦，之後每次連線自動扣除。
+
+    ⚠ 呼叫前必須先請使用者把表筆短路並確認（4 線電阻要 HI/LO 與 Sense HI/LO 一起短路）。
+    依目前的量測項目擷取（OHM2 / OHM4 / DCV / DCI），讀值太大時會拒絕儲存。
+    """
+    with dev.lock:
+        d = dev.need()
+        f = d.func
+        if f.key not in ZERO_LIMITS:
+            raise ValueError(f"目前功能 {f.key} 不支援歸零；請先用 dmm_configure 切到 {', '.join(ZERO_LIMITS)}。")
+        vals = [d.read_block()[0] for _ in range(count)]
+        zeros.load()
+        e = zeros.capture(f.key, vals, d.s.nplc, dev.idn)
+        return {"function": f.key, "label": ZERO_LABELS[f.key], "unit": f.unit,
+                "offset": e.offset, "std": e.std, "n": e.n, "captured": e.captured,
+                "saved_to": str(zeros.path), "auto_apply": zeros.enabled}
+
+
+@mcp.tool()
+@_expected
+def dmm_zero_status() -> dict[str, Any]:
+    """查詢已儲存的歸零值，以及是否自動套用。"""
+    zeros.load()
+    return {"auto_apply": zeros.enabled, "file": str(zeros.path),
+            "offsets": {k: {"label": ZERO_LABELS[k], "unit": FUNC_BY_KEY[k].unit, "offset": e.offset,
+                            "std": e.std, "n": e.n, "captured": e.captured}
+                        for k, e in zeros.entries.items()}}
+
+
+@mcp.tool()
+@_expected
+def dmm_zero_clear(
+    function: Annotated[Literal["OHM2", "OHM4", "DCV", "DCI"] | None,
+                        Field(description="要清除的功能；省略 = 全部清除")] = None,
+    auto_apply: Annotated[bool | None, Field(description="同時設定是否自動套用歸零值")] = None,
+) -> dict[str, Any]:
+    """清除歸零值，或開關自動套用。"""
+    zeros.load()
+    if auto_apply is not None:
+        zeros.set_enabled(auto_apply)
+    if function is not None or auto_apply is None:
+        zeros.clear(function)
+    return {"auto_apply": zeros.enabled, "remaining": sorted(zeros.entries)}
 
 
 @mcp.tool()

@@ -16,8 +16,10 @@ def _data(res):
     return json.loads(res.content[0].text)
 
 
-async def _run():
-    params = StdioServerParameters(command=sys.executable, args=["-m", "carelite_dmm.mcp_server"])
+async def _run(zero_file):
+    import os
+    env = dict(os.environ, CARELITE_DMM_ZERO_FILE=str(zero_file))
+    params = StdioServerParameters(command=sys.executable, args=["-m", "carelite_dmm.mcp_server"], env=env)
     async with stdio_client(params) as (r, w):
         async with ClientSession(r, w) as s:
             await s.initialize()
@@ -50,6 +52,13 @@ async def _run():
             assert bad.is_error and "尚未連線" in bad.content[0].text
             _data(await s.call_tool("dmm_connect", {"adapter": "sim", "address": 15}))
 
+            # 歸零：模擬器的電阻約 1 kΩ（等於「沒短路」）→ 必須拒絕且不存檔
+            _data(await s.call_tool("dmm_configure", {"function": "OHM2", "nplc": 1}))
+            bad = await s.call_tool("dmm_zero_capture", {"count": 3})
+            assert bad.is_error and "沒有短路" in bad.content[0].text
+            zs = _data(await s.call_tool("dmm_zero_status", {}))
+            assert zs["offsets"] == {} and zs["auto_apply"] is True
+
             q = _data(await s.call_tool("dmm_scpi", {"command": "*IDN?"}))
             assert "34401A" in q["response"]
 
@@ -58,6 +67,6 @@ async def _run():
             return tools
 
 
-def test_mcp_stdio_roundtrip():
-    tools = anyio.run(_run)
+def test_mcp_stdio_roundtrip(tmp_path):
+    tools = anyio.run(_run, tmp_path / "zero.json")
     print(sorted(tools))
