@@ -731,6 +731,8 @@ class MainWindow(QMainWindow):
         self._log(f"已連線：{idn}")
         model = idn.split(",")[1].strip() if "," in idn else "DMM"
         self._vfd_message(model[:10])
+        # 跟實機一樣：連線後套用設定並自動開始連續量測（Shift + Single 可暫停）
+        self._autostart = True
         self._apply_now()
 
     def _toggle_acq(self):
@@ -848,6 +850,11 @@ class MainWindow(QMainWindow):
         self.hist.setLabel("bottom", s.function.label, units=s.function.unit)
         self._update_annunciators()
         self._update_vfd()
+        if getattr(self, "_autostart", False):
+            self._autostart = False
+            if self.connected and not self.acquiring:
+                self._log("自動開始連續量測（Shift + Single 暫停）")
+                self._toggle_acq()
 
     def _preset(self, key: str):
         ms = self.ms
