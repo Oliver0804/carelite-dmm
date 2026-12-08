@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from .frontpanel import FrontPanel
+from .helpui import AZ_HINT, FUNCTION_HINTS, IMP_HINT, NPLC_HINT, SAMPLES_HINT, HelpDialog, Section, hint
 from .instrument import (
     AC_FILTERS, APERTURES, AUTOZERO, DIGITS_NPLC, FUNC_BY_KEY, FUNCTIONS, NPLC_CHOICES, OVERLOAD,
     Agilent34401A, MeasSettings, format_range, si_format, si_split,
@@ -340,25 +341,78 @@ class MainWindow(QMainWindow):
         self._sync_widgets()
         self._sync_filter_widgets()
         self._set_connected(False)
+        if not self.settings.value("help_shown", False, type=bool) and not os.environ.get("CARELITE_DMM_PROFILE"):
+            self.settings.setValue("help_shown", True)
+            QTimer.singleShot(400, self._show_help)
 
     # ================================================================ UI
     def _build_ui(self):
         self.panel = FrontPanel()
 
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self._tab_connection(), "連線")
-        self.tabs.addTab(self._tab_measure(), "量測參數")
-        self.tabs.addTab(self._tab_filter(), "濾波")
-        self.tabs.addTab(self._tab_math(), "數學")
-        self.tabs.addTab(self._tab_acquire(), "擷取")
-        self.tabs.setMinimumWidth(360)
-        self.tabs.setMaximumWidth(460)
+        # ---- 左側：依操作步驟排列的可收合分段 ----
+        self.sec_conn = Section("① 連線", self._sec_connection(), expanded=True)
+        self.sec_meas = Section("② 量測項目", self._sec_measure(), expanded=True)
+        self.sec_prec = Section("③ 精度與速度", self._sec_precision(), expanded=False)
+        self.sec_trig = Section("進階：觸發與取樣", self._sec_trigger(), expanded=False)
+        self.sec_filt = Section("數位濾波（電腦端）", self._sec_filter(), expanded=False)
+        self.sec_math = Section("數學運算", self._sec_math(), expanded=False)
+        side = QWidget(); sv = QVBoxLayout(side)
+        sv.setContentsMargins(0, 0, 6, 0); sv.setSpacing(8)
+        for sec in (self.sec_conn, self.sec_meas, self.sec_prec, self.sec_trig, self.sec_filt, self.sec_math):
+            sv.addWidget(sec)
+        sv.addStretch(1)
+        self.sidebar = self._scroll(side)
+        self.sidebar.setMinimumWidth(350)
+        self.sidebar.setMaximumWidth(440)
+
+        # ---- 動作列（常用操作固定顯示，不用切換分頁）----
+        self.bt_start = QPushButton("▶  開始量測"); self.bt_start.setObjectName("Primary")
+        self.bt_start.setMinimumWidth(120)
+        self.bt_start.setToolTip("開始／暫停連續量測（面板：Shift → Single）")
+        self.bt_single = QPushButton("單次讀取")
+        self.bt_single.setToolTip("暫停時讀一筆（面板：Single）")
+        self.sp_interval = QSpinBox(); self.sp_interval.setRange(0, 3_600_000); self.sp_interval.setSuffix(" ms")
+        self.sp_interval.setValue(0); self.sp_interval.setSpecialValueText("最快")
+        self.sp_interval.setSingleStep(100)
+        self.sp_interval.setToolTip("兩筆讀值之間的間隔；「最快」＝儀器能多快就多快")
+        self.sp_max = QSpinBox(); self.sp_max.setRange(0, 10_000_000); self.sp_max.setSpecialValueText("不限")
+        self.sp_max.setSingleStep(100)
+        self.sp_max.setToolTip("量到這麼多筆就自動停止；「不限」＝一直量")
+        self.bt_record = QPushButton("●  記錄 CSV"); self.bt_record.setCheckable(True)
+        self.bt_record.setObjectName("Record")
+        self.bt_record.setToolTip("按下後選擇檔案，之後每一筆讀值都會即時寫入；再按一次停止記錄")
+        self.bt_export = QPushButton("匯出")
+        self.bt_export.setToolTip("把畫面上目前所有資料存成 CSV")
+        self.bt_clear = QPushButton("清除")
+        self.bt_clear.setToolTip("清空圖表與統計（不影響儀器）")
+        self.bt_help = QPushButton("？ 說明")
+        self.bt_help.setToolTip("使用說明：快速入門、面板按鍵、指示燈、小訊號技巧、常見問題")
+        act = QHBoxLayout(); act.setSpacing(8)
+        act.addWidget(self.bt_start); act.addWidget(self.bt_single)
+        act.addSpacing(10)
+        act.addWidget(_form_label("間隔")); act.addWidget(self.sp_interval)
+        act.addWidget(_form_label("筆數")); act.addWidget(self.sp_max)
+        act.addSpacing(10)
+        act.addWidget(self.bt_record); act.addWidget(self.bt_export); act.addWidget(self.bt_clear)
+        act.addStretch(1)
+        act.addWidget(self.bt_help)
+
+        # ---- 下一步提示 ----
+        self.lb_guide = QLabel()
+        self.lb_guide.setObjectName("Guide")
+        self.lb_guide.setWordWrap(True)
 
         self.tiles = {k: StatTile(k) for k in
                       ["平均", "標準差", "穩定度", "最小", "最大", "峰峰值", "筆數", "剔除", "速率"]}
+        tips = {"平均": "目前統計範圍內的平均值", "標準差": "讀值的離散程度（雜訊大小）",
+                "穩定度": "標準差 ÷ 平均，以 ppm 表示；越小越穩定。平均接近 0 時無意義，顯示 —",
+                "最小": "最小讀值", "最大": "最大讀值", "峰峰值": "最大 − 最小",
+                "筆數": "目前圖表上的資料筆數", "剔除": "被離群值剔除排除的筆數（圖上紅點）",
+                "速率": "最近 5 秒的實際讀取速度"}
         tiles = QGridLayout()
         tiles.setSpacing(6)
-        for i, tile in enumerate(self.tiles.values()):
+        for i, (k, tile) in enumerate(self.tiles.items()):
+            tile.setToolTip(tips[k])
             tiles.addWidget(tile, 0, i)
 
         pg.setConfigOptions(antialias=True, background="#111418", foreground="#8a929c")
@@ -384,7 +438,9 @@ class MainWindow(QMainWindow):
         self.sp_window = QSpinBox(); self.sp_window.setRange(0, 1_000_000); self.sp_window.setValue(0)
         self.sp_window.setSpecialValueText("全部"); self.sp_window.setSingleStep(100)
         self.sp_window.setSuffix(" 點")
+        self.sp_window.setToolTip("只畫最近 N 點（長時間記錄時讓圖表跟著捲動）")
         self.ck_raw = QCheckBox("原始曲線"); self.ck_raw.setChecked(True)
+        self.ck_raw.setToolTip("開啟濾波時，用灰線同時顯示未濾波的原始讀值")
         self.ck_mean = QCheckBox("平均線"); self.ck_mean.setChecked(True)
         bar = QHBoxLayout()
         bar.addWidget(QLabel("顯示最近")); bar.addWidget(self.sp_window)
@@ -394,25 +450,27 @@ class MainWindow(QMainWindow):
         w_trend = QWidget(); vt = QVBoxLayout(w_trend); vt.setContentsMargins(4, 6, 4, 4)
         vt.addLayout(bar); vt.addWidget(self.plot, 1)
         self.chart_tabs.addTab(w_trend, "趨勢圖")
-        self.chart_tabs.addTab(self.hist, "直方圖（含常態分布擬合）")
+        self.chart_tabs.addTab(self.hist, "直方圖（讀值分布）")
 
         self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(3000)
         self.ed_cmd = QLineEdit()
-        self.ed_cmd.setPlaceholderText("SCPI 指令：*IDN?、CONF?、SYST:ERR?；++ 開頭送轉接卡")
+        self.ed_cmd.setPlaceholderText("進階：直接輸入 SCPI 指令，例如 *IDN?、CONF?、SYST:ERR?（? 結尾會讀回應）")
         self.bt_send = QPushButton("送出")
         hc = QHBoxLayout(); hc.addWidget(self.ed_cmd, 1); hc.addWidget(self.bt_send)
         w_log = QWidget(); vl = QVBoxLayout(w_log); vl.setContentsMargins(0, 0, 0, 0)
         vl.addWidget(self.log, 1); vl.addLayout(hc)
 
-        right = QWidget(); rv = QVBoxLayout(right); rv.setContentsMargins(0, 0, 0, 0)
+        right = QWidget(); rv = QVBoxLayout(right); rv.setContentsMargins(0, 0, 0, 0); rv.setSpacing(8)
+        rv.addLayout(act)
+        rv.addWidget(self.lb_guide)
         rv.addLayout(tiles)
         split = QSplitter(Qt.Vertical)
         split.addWidget(self.chart_tabs); split.addWidget(w_log)
-        split.setSizes([520, 120])
+        split.setSizes([520, 110])
         rv.addWidget(split, 1)
 
         lower = QSplitter(Qt.Horizontal)
-        lower.addWidget(self.tabs); lower.addWidget(right)
+        lower.addWidget(self.sidebar); lower.addWidget(right)
         lower.setSizes([380, 980])
 
         central = QWidget(); v = QVBoxLayout(central)
@@ -426,14 +484,23 @@ class MainWindow(QMainWindow):
         sa.setWidget(w)
         return sa
 
-    def _tab_connection(self):
-        w = QWidget(); f = QFormLayout(w)
+    @staticmethod
+    def _form(w: QWidget) -> QFormLayout:
+        f = QFormLayout(w)
+        f.setContentsMargins(12, 6, 12, 12)
+        f.setVerticalSpacing(6)
+        f.setRowWrapPolicy(QFormLayout.DontWrapRows)
+        return f
+
+    def _sec_connection(self):
+        w = QWidget(); f = self._form(w)
         self.cb_adapter = QComboBox()
         self.cb_adapter.addItem("CareLite / MeterCare Lite", "carelite")
         self.cb_adapter.addItem("Prologix / AR488 相容", "prologix")
-        self.cb_adapter.addItem("模擬器（無硬體）", "sim")
-        self.cb_port = QComboBox(); self.cb_port.setMinimumWidth(200)
+        self.cb_adapter.addItem("模擬器（沒有接儀器時試用）", "sim")
+        self.cb_port = QComboBox(); self.cb_port.setMinimumWidth(180)
         self.bt_refresh = QPushButton("↻"); self.bt_refresh.setFixedWidth(34)
+        self.bt_refresh.setToolTip("重新掃描串口（剛插上轉接卡時按一下）")
         hp = QHBoxLayout(); hp.addWidget(self.cb_port, 1); hp.addWidget(self.bt_refresh)
         self.sp_addr = QSpinBox(); self.sp_addr.setRange(1, 30); self.sp_addr.setValue(15)
         self.ck_online = QCheckBox("連線前用 ++online 確認位址（部分韌體不支援）")
@@ -442,83 +509,89 @@ class MainWindow(QMainWindow):
         f.addRow(_form_label("轉接卡"), self.cb_adapter)
         f.addRow(_form_label("串口"), hp)
         f.addRow(_form_label("GPIB 位址"), self.sp_addr)
-        f.addRow(self.ck_online)
+        f.addRow(hint("必須和儀器相同：34401A 面板按 Shift → >（I/O MENU）→ HP-IB ADDR 查看。"
+                      "填錯會讓轉接卡卡死，需要拔插 USB。"))
         f.addRow(self.bt_connect)
         f.addRow(_form_label("儀器"), self.lb_idn)
-        f.addRow(_note("位址必須與 34401A 面板 Shift → I/O Menu → HP-IB ADDR 一致；"
-                       "對不存在的位址下指令會讓 CareLite 卡死，需拔插 USB。\n"
-                       "面板左下角的連線鍵也可以連線／中斷。"))
-        return self._scroll(w)
+        f.addRow(self.ck_online)
+        return w
 
-    def _tab_measure(self):
-        w = QWidget(); v = QVBoxLayout(w)
-        g = QGroupBox("功能與量程"); f = QFormLayout(g)
+    def _sec_measure(self):
+        w = QWidget(); f = self._form(w)
         self.cb_func = QComboBox()
         for fn in FUNCTIONS:
-            self.cb_func.addItem(f"{fn.label} ({fn.key})", fn.key)
+            self.cb_func.addItem(f"{fn.label}（{fn.key}）", fn.key)
         self.cb_range = QComboBox()
-        f.addRow(_form_label("功能"), self.cb_func)
+        self.cb_range.setToolTip("「自動」會依讀值大小自動換檔；固定量程可以避免換檔延遲")
+        self.lb_func_hint = hint("")
+        f.addRow(_form_label("項目"), self.cb_func)
         f.addRow(_form_label("量程"), self.cb_range)
-        v.addWidget(g)
+        f.addRow(self.lb_func_hint)
+        g = QGridLayout(); g.setSpacing(6)
+        presets = [("一般量測", "normal", "10 NPLC，平衡速度與精度"),
+                   ("小訊號 / 高精度", "small", "100 NPLC、>10 GΩ、移動平均＋離群值剔除"),
+                   ("低頻 AC", "lowac", "AC 電壓、3 Hz 濾波，適合 < 20 Hz 訊號"),
+                   ("快速擷取", "fast", "0.02 NPLC、關閉歸零與顯示，速度最快")]
+        for i, (t, k, tip) in enumerate(presets):
+            b = QPushButton(t)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, k=k: self._preset(k))
+            g.addWidget(b, i // 2, i % 2)
+        f.addRow(_form_label("一鍵預設"), QWidget())
+        f.addRow(g)
+        return w
 
-        g = QGroupBox("解析度與雜訊抑制（儀器端）"); f = QFormLayout(g)
+    def _sec_precision(self):
+        w = QWidget(); f = self._form(w)
         self.cb_nplc = QComboBox()
         for n in NPLC_CHOICES:
-            d = {0.02: "4½", 0.2: "5½", 1: "5½", 10: "6½", 100: "6½"}[n]
-            self.cb_nplc.addItem(f"{n:g} NPLC（{d} 位）", n)
+            d = {0.02: "4½ 位・最快", 0.2: "5½ 位", 1: "5½ 位", 10: "6½ 位・建議", 100: "6½ 位・最準"}[n]
+            self.cb_nplc.addItem(f"{n:g} NPLC（{d}）", n)
         self.cb_az = QComboBox()
-        for a, t in zip(AUTOZERO, ("ON（每次都歸零，最準）", "OFF（較快，會漂移）", "ONCE（只歸零一次）")):
+        for a, t in zip(AUTOZERO, ("開（最準，建議）", "關（快一倍，會漂移）", "只歸零一次")):
             self.cb_az.addItem(t, a)
         self.cb_imp = QComboBox()
-        self.cb_imp.addItem("10 MΩ（固定）", False)
-        self.cb_imp.addItem("> 10 GΩ（100 mV / 1 V / 10 V 量程）", True)
+        self.cb_imp.addItem("10 MΩ（一般）", False)
+        self.cb_imp.addItem("> 10 GΩ（高阻抗訊號源）", True)
         self.cb_acf = QComboBox()
-        for hz, t in zip(AC_FILTERS, ("3 Hz 慢速（低頻訊號）", "20 Hz 中速", "200 Hz 快速")):
+        for hz, t in zip(AC_FILTERS, ("3 Hz（低頻訊號，最慢）", "20 Hz（一般）", "200 Hz（快）")):
             self.cb_acf.addItem(t, hz)
         self.cb_aper = QComboBox()
-        for a, t in zip(APERTURES, ("10 ms（4½ 位）", "100 ms（5½ 位）", "1 s（6½ 位）")):
+        for a, t in zip(APERTURES, ("10 ms（4½ 位，快）", "100 ms（5½ 位）", "1 s（6½ 位，最準）")):
             self.cb_aper.addItem(t, a)
+        self.lb_est = hint("")
         f.addRow(_form_label("積分時間"), self.cb_nplc)
+        f.addRow(hint(NPLC_HINT))
         f.addRow(_form_label("自動歸零"), self.cb_az)
+        f.addRow(hint(AZ_HINT))
         f.addRow(_form_label("輸入阻抗"), self.cb_imp)
+        f.addRow(hint(IMP_HINT))
         f.addRow(_form_label("AC 濾波器"), self.cb_acf)
         f.addRow(_form_label("閘門時間"), self.cb_aper)
-        v.addWidget(g)
+        f.addRow(self.lb_est)
+        return w
 
-        g = QGroupBox("觸發與取樣"); f = QFormLayout(g)
+    def _sec_trigger(self):
+        w = QWidget(); f = self._form(w)
         self.ck_tdel_auto = QCheckBox("自動"); self.ck_tdel_auto.setChecked(True)
         self.sp_tdel = QDoubleSpinBox(); self.sp_tdel.setRange(0, 3600); self.sp_tdel.setDecimals(3)
         self.sp_tdel.setSuffix(" s"); self.sp_tdel.setSingleStep(0.1)
         ht = QHBoxLayout(); ht.addWidget(self.ck_tdel_auto); ht.addWidget(self.sp_tdel, 1)
         self.sp_samples = QSpinBox(); self.sp_samples.setRange(1, 512)
-        self.sp_samples.setToolTip("每次 READ? 讓儀器連續取 N 筆，電腦端平均成一個點（區塊平均）")
-        self.ck_disp = QCheckBox("儀器面板顯示（關閉可略微加快）"); self.ck_disp.setChecked(True)
-        self.lb_est = _note("")
+        self.ck_disp = QCheckBox("儀器面板顯示讀值"); self.ck_disp.setChecked(True)
+        self.bt_reset = QPushButton("儀器重置（*RST）")
+        self.bt_reset.setToolTip("把 34401A 恢復成出廠預設的量測設定")
         f.addRow(_form_label("觸發延遲"), ht)
+        f.addRow(hint("觸發後等多久才開始量，讓訊號穩定。一般用「自動」即可。"))
         f.addRow(_form_label("每點取樣數"), self.sp_samples)
+        f.addRow(hint(SAMPLES_HINT))
         f.addRow(self.ck_disp)
-        f.addRow(self.lb_est)
-        v.addWidget(g)
+        f.addRow(hint("關閉後 34401A 面板不顯示讀值，可以稍微加快；中斷連線時會自動恢復。"))
+        f.addRow(self.bt_reset)
+        return w
 
-        g = QGroupBox("快速預設"); h = QGridLayout(g)
-        presets = [("一般量測", "normal"), ("小訊號 / 高精度", "small"),
-                   ("低頻 AC", "lowac"), ("快速擷取", "fast")]
-        for i, (t, k) in enumerate(presets):
-            b = QPushButton(t)
-            b.clicked.connect(lambda _=False, k=k: self._preset(k))
-            h.addWidget(b, i // 2, i % 2)
-        v.addWidget(g)
-        v.addWidget(_note("小訊號／高精度：100 NPLC、自動歸零 ON、DCV 使用 >10 GΩ 輸入阻抗，"
-                          "並開啟 10 點移動平均與 4σ 離群值剔除。"))
-
-        self.bt_reset = QPushButton("儀器重置 (*RST)")
-        v.addWidget(self.bt_reset)
-        v.addStretch(1)
-        return self._scroll(w)
-
-    def _tab_filter(self):
-        w = QWidget(); v = QVBoxLayout(w)
-        g = QGroupBox("數位濾波（電腦端）"); f = QFormLayout(g)
+    def _sec_filter(self):
+        w = QWidget(); f = self._form(w)
         self.cb_fmode = QComboBox()
         for k, t in FILTER_MODES.items():
             self.cb_fmode.addItem(t, k)
@@ -527,33 +600,26 @@ class MainWindow(QMainWindow):
         self.sp_tau = QDoubleSpinBox(); self.sp_tau.setRange(1, 1000); self.sp_tau.setValue(5)
         self.sp_tau.setSuffix(" 點")
         self.sp_reset = QDoubleSpinBox(); self.sp_reset.setRange(0, 100); self.sp_reset.setSuffix(" %")
-        self.sp_reset.setToolTip("讀值跳動超過此比例時重置濾波器（換接待測物時避免拖尾），0 = 關閉")
+        self.ck_outlier = QCheckBox("離群值剔除（Hampel）")
+        self.sp_k = QDoubleSpinBox(); self.sp_k.setRange(1.5, 20); self.sp_k.setValue(4)
+        self.sp_k.setSingleStep(0.5); self.sp_k.setSuffix(" σ")
+        f.addRow(hint("只讓顯示與圖表更平滑，不會改變儀器設定。真正降低雜訊請優先調「③ 精度與速度」。"))
         f.addRow(_form_label("濾波方式"), self.cb_fmode)
         f.addRow(_form_label("視窗長度"), self.sp_fwin)
         f.addRow(_form_label("EMA 時間常數"), self.sp_tau)
-        f.addRow(_form_label("跳動重置門檻"), self.sp_reset)
-        v.addWidget(g)
-
-        g = QGroupBox("離群值剔除（Hampel）"); f = QFormLayout(g)
-        self.ck_outlier = QCheckBox("啟用")
-        self.sp_k = QDoubleSpinBox(); self.sp_k.setRange(1.5, 20); self.sp_k.setValue(4)
-        self.sp_k.setSingleStep(0.5); self.sp_k.setSuffix(" σ")
+        f.addRow(_form_label("跳動重置"), self.sp_reset)
+        f.addRow(hint("移動平均／中位數：取最近 N 點；EMA：越大越平滑但反應越慢。"
+                      "跳動重置：讀值突然變化超過此比例（例如換接待測物）就重新開始平均，0 = 關閉。"))
         f.addRow(self.ck_outlier)
-        f.addRow(_form_label("門檻"), self.sp_k)
-        v.addWidget(g)
+        f.addRow(_form_label("剔除門檻"), self.sp_k)
+        f.addRow(hint("偏離近期中位數超過門檻的突波會被排除（圖上標紅點），數字越小剔除越積極。"))
+        return w
 
-        v.addWidget(_note("處理順序：原始讀值 → 離群值剔除 → 平滑濾波 → 數學運算（Null / dB / dBm）→ 顯示。\n\n"
-                          "降低雜訊請優先調整「量測參數」的 NPLC、自動歸零與每點取樣數（儀器端，"
-                          "真正降低量測雜訊）；這裡的濾波只在電腦端平滑顯示，會增加反應延遲。"))
-        v.addStretch(1)
-        return self._scroll(w)
-
-    def _tab_math(self):
-        w = QWidget(); v = QVBoxLayout(w)
-        g = QGroupBox("數學運算"); f = QFormLayout(g)
+    def _sec_math(self):
+        w = QWidget(); f = self._form(w)
         self.cb_math = QComboBox()
-        for k, t in (("off", "關閉"), ("null", "Null 歸零"), ("db", "dB（相對）"), ("dbm", "dBm"),
-                     ("minmax", "Min / Max 統計")):
+        for k, t in (("off", "關閉"), ("null", "Null 歸零（相對值）"), ("db", "dB（相對參考電壓）"),
+                     ("dbm", "dBm（功率）"), ("minmax", "Min / Max 統計")):
             self.cb_math.addItem(t, k)
         self.ed_null = QDoubleSpinBox(); self.ed_null.setDecimals(9); self.ed_null.setRange(-1e9, 1e9)
         self.bt_null_take = QPushButton("取下一筆")
@@ -565,35 +631,12 @@ class MainWindow(QMainWindow):
             self.cb_dbm.addItem(f"{ohm} Ω", float(ohm))
         self.cb_dbm.setCurrentIndex(self.cb_dbm.findData(600.0))
         f.addRow(_form_label("模式"), self.cb_math)
+        f.addRow(hint("Null：以某一筆讀值當作 0，常用來扣掉表筆電阻或偏移（表筆短路後按面板 Null 鍵）。"))
         f.addRow(_form_label("Null 偏移"), hn)
         f.addRow(_form_label("dB 參考"), self.ed_dbref)
         f.addRow(_form_label("dBm 參考阻抗"), self.cb_dbm)
-        v.addWidget(g)
-        v.addWidget(_note("面板操作：Null 鍵＝歸零，Shift + Null＝dB，Shift + Min Max＝dBm。\n"
-                          "Min Max 會重新開始統計，用 ◀ ▶ 在 VFD 上切換 MIN / MAX / AVG / SDEV / N。\n"
-                          "數學運算在電腦端進行，不改變儀器的 CALC 設定。"))
-        v.addStretch(1)
-        return self._scroll(w)
-
-    def _tab_acquire(self):
-        w = QWidget(); f = QFormLayout(w)
-        self.sp_interval = QSpinBox(); self.sp_interval.setRange(0, 3_600_000); self.sp_interval.setSuffix(" ms")
-        self.sp_interval.setValue(0); self.sp_interval.setToolTip("0 = 儀器能多快就多快")
-        self.sp_max = QSpinBox(); self.sp_max.setRange(0, 10_000_000); self.sp_max.setSpecialValueText("不限")
-        self.bt_single = QPushButton("單次讀取")
-        self.bt_start = QPushButton("開始擷取"); self.bt_start.setObjectName("Primary")
-        self.bt_clear = QPushButton("清除資料")
-        self.bt_export = QPushButton("匯出 CSV…")
-        self.ck_autosave = QCheckBox("擷取時即時寫入 CSV（VFD 亮 Mem）")
-        f.addRow(_form_label("取樣間隔"), self.sp_interval)
-        f.addRow(_form_label("筆數上限"), self.sp_max)
-        g = QGridLayout()
-        g.addWidget(self.bt_single, 0, 0); g.addWidget(self.bt_start, 0, 1)
-        g.addWidget(self.bt_clear, 1, 0); g.addWidget(self.bt_export, 1, 1)
-        f.addRow(g)
-        f.addRow(self.ck_autosave)
-        f.addRow(_note("面板 Single＝單次讀取，Shift + Single（Auto/Hold）＝開始／暫停連續擷取。"))
-        return self._scroll(w)
+        f.addRow(hint("面板快捷：Null＝歸零，Shift + Null＝dB，Shift + Min Max＝dBm。"))
+        return w
 
     # ================================================================ wiring
     def _wire(self):
@@ -639,6 +682,8 @@ class MainWindow(QMainWindow):
         self.bt_start.clicked.connect(self._toggle_acq)
         self.bt_clear.clicked.connect(self._clear)
         self.bt_export.clicked.connect(self._export)
+        self.bt_record.toggled.connect(self._toggle_record)
+        self.bt_help.clicked.connect(lambda: self._show_help())
         self.bt_send.clicked.connect(self._send_scpi)
         self.ed_cmd.returnPressed.connect(self._send_scpi)
         self.chart_tabs.currentChanged.connect(lambda _: setattr(self, "_dirty", True))
@@ -704,7 +749,28 @@ class MainWindow(QMainWindow):
             self.acquiring = False
         else:
             self.panel.vfd.set_powered(True)
+        self.sec_conn.set_expanded(not on)
+        self.sec_conn.set_summary(f"已連線 · GPIB {self.sp_addr.value()}" if on else "未連線")
         self._update_annunciators()
+        self._update_guide()
+
+    def _update_guide(self, busy: bool = False):
+        """依目前狀態提示下一步。"""
+        if busy:
+            txt, kind = "連線中…（約 2 秒）。如果超過 15 秒還沒好，請拔插轉接卡 USB 再試一次。", "busy"
+        elif not self.connected:
+            txt, kind = ("<b>第 1 步：</b>確認 34401A 已開機、左側「① 連線」的 GPIB 位址和儀器相同，"
+                         "然後按面板左下角的 <b>連線</b> 鍵（或左側的連線按鈕）。"
+                         "第一次使用請按右上角 <b>？ 說明</b>。"), "idle"
+        elif self.acquiring:
+            txt, kind = ("<b>量測中</b>：按面板上的功能鍵（DC V、AC V、Ω 2W…）可直接切換量測項目；"
+                         "按 <b>❚❚ 暫停</b> 停止，按 <b>● 記錄 CSV</b> 把讀值存檔。"), "run"
+        else:
+            txt, kind = ("<b>已連線、暫停中</b>：按 <b>▶ 開始量測</b> 連續讀值，或按 <b>單次讀取</b> 讀一筆。"), "hold"
+        self.lb_guide.setText("ⓘ  " + txt)
+        self.lb_guide.setProperty("kind", kind)
+        self.lb_guide.style().unpolish(self.lb_guide)
+        self.lb_guide.style().polish(self.lb_guide)
 
     # ================================================================ 連線 / 擷取
     def _toggle_connect(self):
@@ -721,6 +787,7 @@ class MainWindow(QMainWindow):
         self.bt_connect.setEnabled(False)
         self.bt_connect.setText("連線中…")
         self.panel.set_connection("busy", f"GPIB {self.sp_addr.value()}…")
+        self._update_guide(busy=True)
         self.panel.vfd.set_powered(True)
         self.panel.vfd.set_message("CONNECT")
         self.worker.submit(self.worker.connect, kind, port, self.sp_addr.value(), self.ck_online.isChecked())
@@ -741,21 +808,31 @@ class MainWindow(QMainWindow):
             return
         if not self.connected:
             return
-        if self.ck_autosave.isChecked() and not self._autosave:
-            path, _ = QFileDialog.getSaveFileName(
-                self, "即時寫入 CSV", f"34401A_{datetime.now():%Y%m%d_%H%M%S}.csv", "CSV (*.csv)")
-            if not path:
-                return
-            self._open_autosave(path)
         self.worker.submit(self.worker.start, self.sp_interval.value() / 1000.0, self.sp_max.value())
 
     def _on_acq_state(self, on: bool):
         self.acquiring = on
-        self.bt_start.setText("停止擷取" if on else "開始擷取")
+        self.bt_start.setText("❚❚  暫停" if on else "▶  開始量測")
         self.bt_single.setEnabled(self.connected and not on)
-        if not on:
-            self._close_autosave()
         self._update_annunciators()
+        self._update_guide()
+
+    def _toggle_record(self, checked: bool):
+        if checked:
+            path, _ = QFileDialog.getSaveFileName(
+                self, "記錄讀值到 CSV", f"34401A_{datetime.now():%Y%m%d_%H%M%S}.csv", "CSV (*.csv)")
+            if not path:
+                self.bt_record.setChecked(False)
+                return
+            self._open_autosave(path)
+            self.bt_record.setText("■  停止記錄")
+        else:
+            self._close_autosave()
+
+    def _show_help(self, page: str = "快速入門"):
+        dlg = HelpDialog(self, page)
+        dlg.setAttribute(Qt.WA_DeleteOnClose)
+        dlg.show()
 
     # ================================================================ 設定同步
     def _sync_widgets(self):
@@ -792,6 +869,22 @@ class MainWindow(QMainWindow):
         self.cb_math.setCurrentIndex(self.cb_math.findData(self.math.mode))
         for wdg in ws:
             wdg.blockSignals(False)
+        self.lb_func_hint.setText(FUNCTION_HINTS.get(f.key, ""))
+        rng = "自動" if not ms.rng else format_range(f, ms.rng)
+        self.sec_meas.set_summary(f"{f.label} · {rng}" if f.ranges else f.label)
+        parts = []
+        if f.has_nplc:
+            parts.append(f"{ms.nplc:g} NPLC")
+        if f.has_autozero:
+            parts.append(f"歸零{'開' if ms.autozero == 'ON' else '關' if ms.autozero == 'OFF' else '一次'}")
+        if f.key == "DCV" and ms.hi_z:
+            parts.append(">10GΩ")
+        if f.key in ("ACV", "ACI"):
+            parts.append(f"{ms.ac_filter} Hz")
+        if f.key in ("FREQ", "PER"):
+            parts.append(f"閘門 {ms.aperture:g}s")
+        self.sec_prec.set_summary(" · ".join(parts))
+        self.sec_trig.set_summary(f"每點 {ms.samples} 筆" if ms.samples > 1 else "")
         self._update_estimate()
         self._update_annunciators()
 
@@ -901,6 +994,8 @@ class MainWindow(QMainWindow):
         self.sp_reset.setValue(fs.reset_step * 100)
         for wdg in ws:
             wdg.blockSignals(False)
+        self.sec_filt.set_summary(("" if fs.mode == "none" else FILTER_MODES[fs.mode])
+                                  + (" · 剔除" if fs.outlier else ""))
         self.sp_fwin.setEnabled(fs.mode in ("moving", "median"))
         self.sp_tau.setEnabled(fs.mode == "ema")
         self.sp_k.setEnabled(fs.outlier)
@@ -921,6 +1016,7 @@ class MainWindow(QMainWindow):
         self.cb_math.blockSignals(True)
         self.cb_math.setCurrentIndex(self.cb_math.findData(mode))
         self.cb_math.blockSignals(False)
+        self.sec_math.set_summary(self.cb_math.currentText().split("（")[0] if mode != "off" else "")
         self.stats.reset()
         self._update_annunciators()
         self._update_vfd()
@@ -965,7 +1061,7 @@ class MainWindow(QMainWindow):
             self._update_vfd()
             return
         if code == "MENU":
-            self.tabs.setVisible(not self.tabs.isVisible())
+            self.sidebar.setVisible(not self.sidebar.isVisible())
             return
         if code == "RECALL":
             if self.connected:
@@ -1191,6 +1287,10 @@ class MainWindow(QMainWindow):
             self._autosave.close()
             self._log("CSV 已關閉")
         self._autosave = self._autosave_w = None
+        self.bt_record.blockSignals(True)
+        self.bt_record.setChecked(False)
+        self.bt_record.setText("●  記錄 CSV")
+        self.bt_record.blockSignals(False)
         self._update_annunciators()
 
     def _clear(self):
@@ -1273,6 +1373,18 @@ QScrollBar:vertical { background: transparent; width: 10px; }
 QScrollBar::handle:vertical { background: #333a42; border-radius: 5px; min-height: 24px; }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
 QSplitter::handle { background: transparent; }
+#Section { background: #181c20; border: 1px solid #2b3036; border-radius: 8px; }
+#SectionHeader { background: transparent; border: none; color: #e4e7eb; font-weight: 700; font-size: 13px;
+                 padding: 9px 8px; text-align: left; }
+#SectionHeader:hover { color: #3fd4c0; }
+#SectionSummary { color: #3fd4c0; font-size: 11px; background: transparent; }
+#Hint { color: #7d8590; font-size: 11px; background: transparent; }
+#Guide { background: #16252a; border: 1px solid #1f4b47; border-radius: 8px; padding: 8px 12px;
+         color: #cfe9e4; font-size: 12px; }
+#Guide[kind="idle"] { background: #1f2329; border-color: #3a4048; color: #dfe3e8; }
+#Guide[kind="busy"] { background: #2a2414; border-color: #6b5517; color: #f3dfa6; }
+#Guide[kind="hold"] { background: #1c2230; border-color: #33415c; color: #d5def0; }
+QPushButton#Record:checked { background: #6e1f24; border-color: #e5534b; color: #ffd7d5; font-weight: 600; }
 QToolTip { background: #23282e; color: #e4e7eb; border: 1px solid #3fd4c0; padding: 4px; }
 """
 
