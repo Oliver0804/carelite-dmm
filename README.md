@@ -5,7 +5,9 @@
 
 跨平台（Windows / macOS / Linux）GUI 工具，透過 **MeterCare / CareLite USB-GPIB 轉接卡**（或 Prologix、AR488 相容卡）讀取 **Agilent / HP 34401A** 的量測數據。
 
-![](docs/screenshot.png)
+![實機畫面：CareLite + HP 34401A](docs/screenshot-hardware.png)
+
+<sub>實機畫面：CareLite 轉接卡 + HP 34401A，表筆短路量測 DC 電壓（1000 V 量程）。</sub>
 
 ## 功能
 
@@ -47,6 +49,18 @@
 ### 其他
 - SCPI 主控台：`?` 結尾的指令會讀回應，`++` 開頭的指令直接送給轉接卡
 - 內建 34401A 模擬器，沒有接硬體也能操作
+
+## 畫面
+
+| 直方圖：讀值分布＋常態分布擬合 | 歸零校正：扣除表筆電阻、離群值標紅 |
+|---|---|
+| ![直方圖](docs/screenshot-histogram.png) | ![歸零校正](docs/screenshot-zero.png) |
+
+| 內建使用說明（快速入門、面板按鍵、指示燈、小訊號技巧、常見問題） |
+|---|
+| ![使用說明](docs/screenshot-help.png) |
+
+<sub>直方圖與歸零校正兩張是用內建模擬器產生的畫面（左下角顯示「模擬器」）。</sub>
 
 ## 安裝與執行
 
