@@ -1,0 +1,55 @@
+"""透過 stdio 啟動 MCP 伺服器，以真正的 MCP client 呼叫工具（使用模擬器，不需要硬體）。"""
+import json
+import sys
+
+import anyio
+import pytest
+from mcp.client.session import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+
+
+def _data(res):
+    assert not res.is_error, res.content
+    if getattr(res, "structured_content", None):
+        sc = res.structured_content
+        return sc.get("result", sc)
+    return json.loads(res.content[0].text)
+
+
+async def _run():
+    params = StdioServerParameters(command=sys.executable, args=["-m", "carelite_dmm.mcp_server"])
+    async with stdio_client(params) as (r, w):
+        async with ClientSession(r, w) as s:
+            await s.initialize()
+            tools = {t.name for t in (await s.list_tools()).tools}
+            assert {"dmm_connect", "dmm_configure", "dmm_read", "dmm_disconnect", "dmm_scpi"} <= tools
+
+            st = _data(await s.call_tool("dmm_status", {}))
+            assert st["connected"] is False
+
+            c = _data(await s.call_tool("dmm_connect", {"adapter": "sim", "address": 15}))
+            assert c["connected"] and "34401A" in c["idn"]
+
+            cfg = _data(await s.call_tool("dmm_configure", {"function": "DCV", "nplc": 1, "samples_per_point": 5}))
+            assert cfg["applied"]["samples_per_point"] == 5 and cfg["instrument_error"] is None
+
+            rd = _data(await s.call_tool("dmm_read", {"count": 5}))
+            assert rd["count"] == 5 and len(rd["readings"]) == 5 and 4.9 < rd["stats"]["mean"] < 5.1
+
+            bad = await s.call_tool("dmm_configure", {"function": "DCV", "range": 7})
+            assert bad.is_error                                   # 不存在的量程
+
+            bad = await s.call_tool("dmm_scpi", {"command": "++addr 3"})
+            assert bad.is_error                                   # 禁止轉接卡指令
+
+            q = _data(await s.call_tool("dmm_scpi", {"command": "*IDN?"}))
+            assert "34401A" in q["response"]
+
+            d = _data(await s.call_tool("dmm_disconnect", {}))
+            assert d["disconnected"] is True
+            return tools
+
+
+def test_mcp_stdio_roundtrip():
+    tools = anyio.run(_run)
+    print(sorted(tools))

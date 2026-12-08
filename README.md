@@ -75,6 +75,32 @@ PyInstaller 不能跨平台編譯，要在哪個系統用，就在哪個系統�
 2. **HP-IB ADDR** 出廠預設是 `22`，但**一定要看面板實際顯示的值**（這台是 `15`），GUI 的 GPIB 位址要跟這裡一致
 3. **LANGUAGE** 設為 `SCPI`
 
+## MCP：讓 AI 助理直接操作儀器
+
+`carelite-dmm-mcp` 是一個 MCP（Model Context Protocol）伺服器，Claude Code 等 AI 助理可以透過它連線、設定與讀取 34401A。
+
+註冊到 Claude Code：
+
+```bash
+claude mcp add carelite-dmm -s user -- uv --directory ~/code/carelite-dmm run carelite-dmm-mcp
+```
+
+提供的工具：
+
+| 工具 | 用途 |
+|---|---|
+| `dmm_list_ports` | 列出串口 |
+| `dmm_connect` | 連線（預設位址 15、自動找 CareLite；`adapter="sim"` 用模擬器） |
+| `dmm_configure` | 設定量測項目、量程、NPLC、自動歸零、輸入阻抗、AC 濾波器、閘門時間、每點取樣數、觸發延遲 |
+| `dmm_read` | 讀 N 筆（可設間隔），回傳讀值與統計（平均、標準差、ppm、最小、最大、峰峰值） |
+| `dmm_status` / `dmm_disconnect` | 查詢狀態／中斷連線（恢復面板顯示並交還 Local） |
+| `dmm_check_errors` / `dmm_reset` | 讀出並清空錯誤佇列／`*RST` |
+| `dmm_scpi` | 進階：直接送 SCPI（限 60 字元、禁止 `++` 轉接卡指令） |
+
+使用範例（對 AI 說）：「用 34401A 量一下這顆電阻，4 線、高精度，讀 20 筆給我平均和 ppm」。
+
+注意：串口以獨佔模式開啟，**GUI 連線中時 MCP 無法使用，反之亦然**，請先在其中一邊中斷連線。
+
 ## 字型授權
 
 VFD 字型使用 [DSEG](https://github.com/keshikan/DSEG)（DSEG14 Classic Bold），授權為 SIL Open Font License 1.1，授權全文見 `carelite_dmm/fonts/DSEG-LICENSE.txt`。
@@ -82,7 +108,7 @@ VFD 字型使用 [DSEG](https://github.com/keshikan/DSEG)（DSEG14 Classic Bold�
 ## 測試
 
 ```bash
-uv run --with pytest pytest -q
+uv run --with pytest pytest -q   # 含 MCP stdio 往返測試（使用模擬器）
 ```
 
 ## CareLite 韌體的特性與注意事項

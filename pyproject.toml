@@ -7,11 +7,13 @@ dependencies = [
     "pyserial>=3.5",
     "PySide6-Essentials>=6.6",
     "pyqtgraph>=0.13",
+    "mcp>=2.3,<3",
 ]
 
 [project.scripts]
 carelite-dmm = "carelite_dmm.gui:main"
 carelite-dmm-cli = "carelite_dmm.cli:main"
+carelite-dmm-mcp = "carelite_dmm.mcp_server:main"
 
 [build-system]
 requires = ["hatchling"]

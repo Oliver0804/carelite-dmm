@@ -143,8 +143,14 @@ class PrologixLikeTransport(Transport):
     # ---- Transport ----
     def open(self) -> None:
         try:
-            self.ser = serial.Serial(self.port, self.baud, timeout=0.2, write_timeout=2)
-        except serial.SerialException as e:
+            # 獨佔開啟：GUI 與 MCP 伺服器不能同時使用同一個轉接卡（Windows 串口本來就是獨佔）
+            self.ser = serial.Serial(self.port, self.baud, timeout=0.2, write_timeout=2, exclusive=True)
+        except (serial.SerialException, OSError, ValueError) as e:
+            busy = any(k in str(e).lower() for k in ("busy", "resource temporarily", "access is denied",
+                                                    "permission", "locked", "errno 35", "errno 16"))
+            if busy:
+                raise TransportError(f"{self.port} 正被其他程式使用（例如 GUI 或 MCP 伺服器），"
+                                     "請先在那邊中斷連線。") from e
             raise TransportError(f"無法開啟 {self.port}：{e}") from e
         time.sleep(0.2)
         self.ser.reset_input_buffer()
